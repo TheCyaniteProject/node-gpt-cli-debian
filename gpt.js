@@ -167,6 +167,44 @@ async function saveSession() {
   }
 }
 
+// Simple terminal spinner for waiting states
+function createSpinner(text = '') {
+  const frames = ['-', '\\', '|', '/'];
+  let i = 0;
+  let timer = null;
+  let lastLen = 0;
+  const enabled = process.stdout.isTTY && !options.quiet;
+  function draw(frame) {
+    const msg = text ? `${text} ${frame}` : frame;
+    // Clear entire line to avoid leftover characters and races
+    process.stdout.write(`\x1b[2K\r${msg}`);
+    lastLen = msg.length;
+  }
+  return {
+    start(interval = 120) {
+      if (!enabled || timer) return this;
+      draw(frames[0]);
+      timer = setInterval(() => {
+        i = (i + 1) % frames.length;
+        draw(frames[i]);
+      }, interval);
+      return this;
+    },
+    stop(clearLine = true) {
+      if (!enabled) return;
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (clearLine) {
+        // Erase entire line and return cursor to start
+        process.stdout.write(`\x1b[2K\r`);
+        lastLen = 0;
+      }
+    }
+  };
+}
+
 function buildUserContent(text) {
   return (options.in ? fileData + "\n" : "") + text + (options.dev ? "\nDon't respond with anything other than code. Don't include any markdown." : "");
 }
@@ -199,6 +237,7 @@ async function chatOnce(userInput) {
     const streamingEnabled = options.stream && !options.dev; // disable streaming when dev mode to allow clean output
     if (streamingEnabled) {
       // Stream tokens as they arrive
+      const spinner = createSpinner().start();
       const stream = await client.chat.completions.create({
         model: options.model,
         messages,
@@ -208,11 +247,20 @@ async function chatOnce(userInput) {
       });
 
       let reply = '';
+      let gotFirst = false;
       for await (const part of stream) {
         const delta = part.choices?.[0]?.delta?.content || '';
+        if (!gotFirst && delta) {
+          // Ensure spinner is cleared before first token prints
+          spinner.stop();
+          process.stdout.write('\x1b[2K\r');
+          gotFirst = true;
+        }
         reply += delta;
         if (!options.quiet && delta) process.stdout.write(delta);
       }
+      // Ensure spinner is stopped. Do not clear if we already printed tokens.
+      spinner.stop(!gotFirst);
       if (!options.quiet) process.stdout.write('\n');
 
       // Save the assistant's reply to chat history
@@ -221,12 +269,14 @@ async function chatOnce(userInput) {
       if (options.out) fs.writeFileSync(options.out, reply.trim());
     } else {
       // Non-streaming path
+      const spinner = createSpinner().start();
       const completion = await client.chat.completions.create({
         model: options.model,
         messages,
         temperature: typeof options.temperature === 'number' && !Number.isNaN(options.temperature) ? options.temperature : undefined,
         max_tokens: typeof options.maxTokens === 'number' && !Number.isNaN(options.maxTokens) ? options.maxTokens : undefined,
       });
+      spinner.stop();
       let reply = (completion.choices?.[0]?.message?.content || '').trim();
 
       // If dev mode, strip code fences for script-friendly output
@@ -328,6 +378,7 @@ async function startInteractive() {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true, completer });
   const ask = (q) => new Promise((resolve) => rl.question(q, resolve));
   console.log('Interactive mode. Type /help for commands.');
+  console.log(`Model: ${options.model}`);
   console.log(`Session file: ${sessionFile || 'N/A'}`);
 
   // Lazy-load diff library for preview; disable preview if unavailable
@@ -844,13 +895,19 @@ async function startInteractive() {
     // Note: caller may attach an AbortController through arguments via binding/closure
     const controller = runModelWithTools._controller;
     for (let step = 0; step < 20; step++) {
-      const completion = await client.chat.completions.create({
-        model: options.model,
-        messages: toChatMessages(),
-        tools: toolDefinitions,
-        temperature: typeof options.temperature === 'number' && !Number.isNaN(options.temperature) ? options.temperature : undefined,
-        max_tokens: typeof options.maxTokens === 'number' && !Number.isNaN(options.maxTokens) ? options.maxTokens : undefined,
-      }, controller ? { signal: controller.signal } : undefined);
+      const spinner = createSpinner().start();
+      let completion;
+      try {
+        completion = await client.chat.completions.create({
+          model: options.model,
+          messages: toChatMessages(),
+          tools: toolDefinitions,
+          temperature: typeof options.temperature === 'number' && !Number.isNaN(options.temperature) ? options.temperature : undefined,
+          max_tokens: typeof options.maxTokens === 'number' && !Number.isNaN(options.maxTokens) ? options.maxTokens : undefined,
+        }, controller ? { signal: controller.signal } : undefined);
+      } finally {
+        spinner.stop();
+      }
 
       const msg = completion.choices?.[0]?.message || {};
       const toolCalls = msg.tool_calls || [];
