@@ -306,13 +306,35 @@ async function requestTextCompletion({ model, messages, stream = false, requestO
   }, requestOptions);
 }
 
-async function requestResponseApi({ model, messages, requestOptions }) {
-  return await client.responses.create({
+async function requestResponseApi({ model, messages, input, tools, previousResponseId, requestOptions }) {
+  const responseTools = Array.isArray(tools)
+    ? tools.map((tool) => {
+        if (tool?.type === 'function' && tool?.function?.name) {
+          return {
+            type: 'function',
+            name: tool.function.name,
+            description: tool.function.description,
+            parameters: tool.function.parameters,
+          };
+        }
+        return tool;
+      })
+    : undefined;
+
+  const payload = {
     model,
-    input: buildCompletionPrompt(messages),
+    input: input !== undefined ? input : buildCompletionPrompt(messages),
     temperature: typeof options.temperature === 'number' && !Number.isNaN(options.temperature) ? options.temperature : undefined,
     max_output_tokens: typeof options.maxTokens === 'number' && !Number.isNaN(options.maxTokens) ? options.maxTokens : undefined,
-  }, requestOptions);
+    ...(Array.isArray(responseTools) && responseTools.length ? { tools: responseTools } : {}),
+    ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
+  };
+  return await client.responses.create(payload, requestOptions);
+}
+
+function getResponseToolCalls(response) {
+  const outputItems = Array.isArray(response?.output) ? response.output : [];
+  return outputItems.filter((item) => item?.type === 'function_call' && typeof item?.name === 'string');
 }
 
 async function chatOnce(userInput) {
@@ -695,6 +717,22 @@ async function startInteractive() {
     {
       type: 'function',
       function: {
+        name: 'get_git_history',
+        description: 'Fetch git commit history for the current repository (cwd) with optional filters.',
+        parameters: {
+          type: 'object',
+          properties: {
+            limit: { type: 'number', description: 'Maximum number of commits to return.', minimum: 1, maximum: 200 },
+            ref: { type: 'string', description: 'Optional git revision/range (for example: HEAD, main, HEAD~20..HEAD).' },
+            filePath: { type: 'string', description: 'Optional file path to limit commit history to a single file.' }
+          },
+          required: []
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
         name: 'manage_todo',
         description: 'Create, update, list, or delete todo items for this interactive session.',
         parameters: {
@@ -1013,6 +1051,72 @@ async function startInteractive() {
             return JSON.stringify({ error: e?.message || String(e), path: p });
           }
         }
+        case 'get_git_history': {
+          const limit = Math.min(Math.max(Number(args?.limit) || 20, 1), 200);
+          const ref = String(args?.ref || 'HEAD').trim();
+          const filePathArg = args?.filePath == null ? '' : String(args.filePath).trim();
+          const gitArgs = [
+            'log',
+            `-${limit}`,
+            '--date=iso-strict',
+            '--pretty=format:%H%x09%an%x09%ad%x09%s'
+          ];
+          if (ref) gitArgs.push(ref);
+          if (filePathArg) gitArgs.push('--', filePathArg);
+
+          if (debugEnabled) console.log(`[Tool call] get_git_history ${JSON.stringify({ limit, ref, filePath: filePathArg || undefined })}`);
+          logLine(`CALL get_git_history args=${JSON.stringify({ limit, ref, filePath: filePathArg || undefined })}`);
+
+          return await new Promise((resolve) => {
+            const child = spawn('git', gitArgs, { cwd: process.cwd() });
+            let stdout = '';
+            let stderr = '';
+
+            child.stdout.on('data', (d) => { stdout += d.toString(); });
+            child.stderr.on('data', (d) => { stderr += d.toString(); });
+
+            child.on('close', (code) => {
+              if (code !== 0) {
+                logLine(`RESULT get_git_history exit=${code} stderr_len=${stderr.length}`);
+                return resolve(JSON.stringify({
+                  error: 'Failed to read git history',
+                  exitCode: code,
+                  stderr,
+                  stdout,
+                  gitArgs
+                }));
+              }
+
+              const commits = stdout
+                .split('\n')
+                .filter(Boolean)
+                .map((line) => {
+                  const [hash, author, date, ...subjectParts] = line.split('\t');
+                  return {
+                    hash: hash || '',
+                    author: author || '',
+                    date: date || '',
+                    subject: subjectParts.join('\t') || ''
+                  };
+                });
+
+              console.log(`[Fetched ${commits.length} git commit(s)]`);
+              logLine(`RESULT get_git_history count=${commits.length}`);
+              resolve(JSON.stringify({
+                repository: process.cwd(),
+                limit,
+                ref,
+                filePath: filePathArg || undefined,
+                commits
+              }));
+            });
+
+            child.on('error', (e) => {
+              logLine(`ERROR get_git_history ${e?.message || String(e)}`);
+              resolve(JSON.stringify({ error: e?.message || String(e), gitArgs }));
+            });
+          });
+        }
         case 'manage_todo': {
           const action = String(args?.action || '').toLowerCase();
           if (action === 'create') {
@@ -1071,44 +1175,86 @@ async function startInteractive() {
     const controller = runModelWithTools._controller;
     const model = options.model;
     let endpoint = getEndpointForModel(model);
-    if (endpoint === 'completions' || endpoint === 'responses') {
+    if (endpoint === 'completions') {
       if (!options.quiet) {
-        const endpointLabel = endpoint === 'completions' ? '/v1/completions' : '/v1/responses';
+        const endpointLabel = '/v1/completions';
         console.log(`[Info] This model uses ${endpointLabel}; tool-calling is unavailable in interactive mode for this model.`);
       }
       const spinner = createSpinner().start();
       let completion;
-      let response;
       try {
-        if (endpoint === 'completions') {
-          completion = await requestTextCompletion({
-            model,
-            messages: toChatMessages(),
-            stream: false,
-            requestOptions: controller ? { signal: controller.signal } : undefined,
-          });
-        } else {
-          response = await requestResponseApi({
-            model,
-            messages: toChatMessages(),
-            requestOptions: controller ? { signal: controller.signal } : undefined,
-          });
-        }
+        completion = await requestTextCompletion({
+          model,
+          messages: toChatMessages(),
+          stream: false,
+          requestOptions: controller ? { signal: controller.signal } : undefined,
+        });
       } catch (err) {
-        if (endpoint === 'completions' && shouldFallbackToResponses(err)) {
+        if (shouldFallbackToResponses(err)) {
           rememberEndpointForModel(model, 'responses', 'completions endpoint failed; using responses API');
-          response = await requestResponseApi({
-            model,
-            messages: toChatMessages(),
-            requestOptions: controller ? { signal: controller.signal } : undefined,
-          });
+          return await runModelWithTools();
         } else {
           throw err;
         }
       } finally {
         spinner.stop();
       }
-      const reply = response ? (response.output_text || '').trim() : (completion.choices?.[0]?.text || '').trim();
+      const reply = (completion.choices?.[0]?.text || '').trim();
+      if (!options.quiet && reply) console.log(reply);
+      chatHistory.push({ role: 'assistant', content: reply });
+      await saveSession();
+      if (options.out) fs.writeFileSync(options.out, reply);
+      return;
+    }
+    if (endpoint === 'responses') {
+      let response;
+      const spinner = createSpinner().start();
+      try {
+        response = await requestResponseApi({
+          model,
+          messages: toChatMessages(),
+          tools: toolDefinitions,
+          requestOptions: controller ? { signal: controller.signal } : undefined,
+        });
+      } finally {
+        spinner.stop();
+      }
+
+      for (let step = 0; step < 20; step++) {
+        const toolCalls = getResponseToolCalls(response);
+        if (!toolCalls.length) break;
+
+        const toolOutputs = [];
+        for (const call of toolCalls) {
+          let args = {};
+          try {
+            args = call.arguments ? JSON.parse(call.arguments) : {};
+          } catch (_) {
+            args = {};
+          }
+          const toolResult = await runLocalTool(call.name, args);
+          toolOutputs.push({
+            type: 'function_call_output',
+            call_id: call.call_id,
+            output: typeof toolResult === 'string' ? toolResult : JSON.stringify(toolResult),
+          });
+        }
+
+        const followSpinner = createSpinner().start();
+        try {
+          response = await requestResponseApi({
+            model,
+            input: toolOutputs,
+            tools: toolDefinitions,
+            previousResponseId: response.id,
+            requestOptions: controller ? { signal: controller.signal } : undefined,
+          });
+        } finally {
+          followSpinner.stop();
+        }
+      }
+
+      const reply = (response?.output_text || '').trim();
       if (!options.quiet && reply) console.log(reply);
       chatHistory.push({ role: 'assistant', content: reply });
       await saveSession();
