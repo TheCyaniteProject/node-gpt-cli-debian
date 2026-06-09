@@ -899,6 +899,21 @@ async function startInteractive() {
     {
       type: 'function',
       function: {
+        name: 'run_javascript',
+        description: 'Run a JavaScript code snippet with Node.js and return stdout/stderr/exitCode.',
+        parameters: {
+          type: 'object',
+          properties: {
+            code: { type: 'string', description: 'The JavaScript code to execute.' },
+            timeoutMs: { type: 'number', description: 'Optional timeout in milliseconds.', minimum: 100, maximum: 600000 }
+          },
+          required: ['code']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
         name: 'search_files',
         description: 'Search for files by name substring within the current workspace directory.',
         parameters: {
@@ -1097,6 +1112,56 @@ async function startInteractive() {
     }
   }
 
+  async function summarizeJavaScriptForPermission(code) {
+    const source = String(code || '');
+    const trimmed = source.trim();
+    if (!trimmed) return 'No JavaScript code content was provided.';
+
+    const maxChars = 120000;
+    const truncated = source.length > maxChars;
+    const modelInput = truncated
+      ? `${source.slice(0, maxChars)}\n\n/* code truncated for summarization */`
+      : source;
+
+    try {
+      const summaryResponse = await client.responses.create({
+        model: 'gpt-5-nano',
+        input: [
+          {
+            role: 'system',
+            content: 'Summarize JavaScript code for execution permission. Return exactly one short sentence in plain text. No markdown, no bullets.'
+          },
+          {
+            role: 'user',
+            content: `Summarize this JavaScript in one sentence. Include any potentially risky behavior if present.\n\n${modelInput}`
+          }
+        ]
+      });
+
+      const summary = String(summaryResponse?.output_text || '').replace(/\s+/g, ' ').trim();
+      if (summary) return summary;
+    } catch (_) {
+      // Fall through to local fallback summary.
+    }
+
+    const lineCount = source.split('\n').length;
+    const truncNote = truncated ? ' (summary input was truncated)' : '';
+    return `JavaScript snippet with about ${lineCount} line(s) is requesting execution in Node.js${truncNote}.`;
+  }
+
+  async function askApproveDenyShow(promptText, showContent, summaryText) {
+    while (true) {
+      if (summaryText) console.log(`[Summary] ${summaryText}`);
+      const ans = (await ask(`${promptText} [y/n/show]: `)).trim().toLowerCase();
+      if (ans === 'y' || ans === 'yes') return true;
+      if (ans === 'n' || ans === 'no') return false;
+      if (ans === 'show' || ans === 's') {
+        console.log('[Showing full JavaScript code]');
+        console.log(`{\n${String(showContent || '')}\n}`);
+      }
+    }
+  }
+
   // Tool runners with optional permission prompts
   async function runLocalTool(toolName, args) {
     // In-session permission cache: commands always require consent; files can reuse
@@ -1185,6 +1250,46 @@ async function startInteractive() {
             child.on('error', (e) => {
               if (timer) clearTimeout(timer);
               logLine(`ERROR run_command ${e?.message || String(e)}`);
+              resolve(JSON.stringify({ exitCode: null, error: e?.message || String(e) }));
+            });
+          });
+        }
+        case 'run_javascript': {
+          const jsCode = String(args?.code || '');
+          if (!jsCode.trim()) return JSON.stringify({ error: 'Missing code.' });
+          const timeoutMs = Math.min(Math.max(Number(args?.timeoutMs) || 0, 0), 600000);
+          const summary = await summarizeJavaScriptForPermission(jsCode);
+          const ok = await askApproveDenyShow('ChatGPT would like to execute JavaScript code with Node.js.', jsCode, summary);
+          if (!ok) return JSON.stringify({ error: 'Permission denied by user.' });
+          if (debugEnabled) console.log(`[Tool call] run_javascript ${JSON.stringify({ codeBytes: jsCode.length, timeoutMs: timeoutMs || undefined })}`);
+          logLine(`CALL run_javascript args=${JSON.stringify({ codeBytes: jsCode.length, timeoutMs: timeoutMs || undefined })}`);
+          return await new Promise((resolve) => {
+            const child = spawn(process.execPath, ['-e', jsCode], { cwd: process.cwd() });
+            let stdout = '';
+            let stderr = '';
+            let timedOut = false;
+            let timer = null;
+            if (timeoutMs > 0) {
+              timer = setTimeout(() => {
+                timedOut = true;
+                try { child.kill('SIGKILL'); } catch (_) {}
+              }, timeoutMs);
+            }
+            child.stdout.on('data', (d) => { stdout += d.toString(); });
+            child.stderr.on('data', (d) => { stderr += d.toString(); });
+            child.on('close', (code) => {
+              if (timer) clearTimeout(timer);
+              console.log(`[Ran JavaScript (exit ${code ?? 'null'}${timedOut ? ', timed out' : ''})]`);
+              if (debugEnabled) {
+                if (stdout) console.log(`[stdout]\n${stdout}`);
+                if (stderr) console.log(`[stderr]\n${stderr}`);
+              }
+              logLine(`RESULT run_javascript exit=${code} timedOut=${timedOut ? 'yes' : 'no'} stdout_len=${stdout.length} stderr_len=${stderr.length}`);
+              resolve(JSON.stringify({ exitCode: code, stdout, stderr, timedOut }));
+            });
+            child.on('error', (e) => {
+              if (timer) clearTimeout(timer);
+              logLine(`ERROR run_javascript ${e?.message || String(e)}`);
               resolve(JSON.stringify({ exitCode: null, error: e?.message || String(e) }));
             });
           });
