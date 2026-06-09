@@ -211,6 +211,262 @@ function buildUserContent(text) {
   return (options.in ? fileData + "\n" : "") + text + (options.dev ? "\nDon't respond with anything other than code. Don't include any markdown." : "");
 }
 
+function decodeHtmlEntities(input) {
+  return String(input || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    });
+}
+
+function stripHtml(input) {
+  return decodeHtmlEntities(String(input || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+function htmlToTextBlob(html) {
+  const clean = String(html || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<svg[\s\S]*?<\/svg>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ');
+  return decodeHtmlEntities(clean).replace(/\s+/g, ' ').trim();
+}
+
+function extractHtmlTitle(html) {
+  const m = String(html || '').match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  return m ? stripHtml(m[1]).trim() : '';
+}
+
+async function fetchUrlContent(url, { timeoutMs = 10000, maxChars = 12000, includeHtml = false } = {}) {
+  const target = String(url || '').trim();
+  if (!/^https?:\/\//i.test(target)) {
+    return { ok: false, error: 'Only http(s) URLs are supported.', url: target };
+  }
+
+  const timeout = Math.min(Math.max(Number(timeoutMs) || 10000, 1000), 30000);
+  const limit = Math.min(Math.max(Number(maxChars) || 12000, 500), 200000);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const headers = { 'accept-language': 'en-US,en;q=0.9', 'user-agent': 'gpt-cli/1.0 (+https://openai.com)' };
+
+  try {
+    const res = await fetch(target, { signal: controller.signal, headers, redirect: 'follow' });
+    const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+    const finalUrl = res.url || target;
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: `HTTP ${res.status}`,
+        status: res.status,
+        url: target,
+        finalUrl,
+        contentType,
+      };
+    }
+
+    const isTextLike =
+      contentType.includes('text/') ||
+      contentType.includes('application/json') ||
+      contentType.includes('application/xml') ||
+      contentType.includes('application/xhtml') ||
+      contentType.includes('application/javascript');
+
+    if (!isTextLike) {
+      return {
+        ok: false,
+        error: `Unsupported content type: ${contentType || 'unknown'}`,
+        status: res.status,
+        url: target,
+        finalUrl,
+        contentType,
+      };
+    }
+
+    const raw = await res.text();
+    const isHtml = contentType.includes('text/html') || contentType.includes('application/xhtml');
+    const textContent = isHtml ? htmlToTextBlob(raw) : raw.replace(/\s+/g, ' ').trim();
+    const content = textContent.slice(0, limit);
+    const title = isHtml ? extractHtmlTitle(raw) : '';
+
+    const out = {
+      ok: true,
+      url: target,
+      finalUrl,
+      status: res.status,
+      contentType,
+      title,
+      content,
+      contentChars: content.length,
+      truncated: textContent.length > content.length,
+    };
+
+    if (includeHtml && isHtml) {
+      out.html = raw.slice(0, Math.min(limit * 2, 300000));
+      out.htmlTruncated = raw.length > out.html.length;
+    }
+    return out;
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e), url: target };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function resolveDuckDuckGoHref(href) {
+  const raw = String(href || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('/l/?')) {
+    try {
+      const u = new URL(`https://duckduckgo.com${raw}`);
+      const target = u.searchParams.get('uddg');
+      if (target) return decodeURIComponent(target);
+    } catch (_) {}
+  }
+  if (raw.startsWith('//')) return `https:${raw}`;
+  if (raw.startsWith('/')) return `https://duckduckgo.com${raw}`;
+  return raw;
+}
+
+async function runWebSearch(query, { maxResults = 5, timeoutMs = 10000, maxPages = 3, maxContentChars = 3000 } = {}) {
+  const q = String(query || '').trim();
+  const max = Math.min(Math.max(Number(maxResults) || 5, 1), 10);
+  const timeout = Math.min(Math.max(Number(timeoutMs) || 10000, 1000), 30000);
+  const pagesToFetch = Math.min(Math.max(Number(maxPages) || 3, 0), 5);
+  const contentLimit = Math.min(Math.max(Number(maxContentChars) || 3000, 500), 12000);
+  if (!q) return { query: q, results: [], error: 'Missing query.' };
+
+  const seen = new Set();
+  const results = [];
+  const addResult = (item) => {
+    if (!item || !item.url) return;
+    const key = item.url.trim();
+    if (!key || seen.has(key) || results.length >= max) return;
+    seen.add(key);
+    results.push(item);
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const headers = { 'accept-language': 'en-US,en;q=0.9', 'user-agent': 'gpt-cli/1.0 (+https://openai.com)' };
+
+  const fetchResultContent = async (url) => {
+    const res = await fetchUrlContent(url, { timeoutMs: timeout, maxChars: contentLimit, includeHtml: false });
+    return res?.ok ? String(res.content || '') : '';
+  };
+
+  try {
+    const apiUrl = new URL('https://api.duckduckgo.com/');
+    apiUrl.searchParams.set('q', q);
+    apiUrl.searchParams.set('format', 'json');
+    apiUrl.searchParams.set('no_redirect', '1');
+    apiUrl.searchParams.set('no_html', '1');
+    apiUrl.searchParams.set('skip_disambig', '1');
+
+    try {
+      const r = await fetch(apiUrl, { signal: controller.signal, headers });
+      if (r.ok) {
+        const data = await r.json();
+        if (data?.AbstractURL && data?.AbstractText) {
+          addResult({
+            title: data.Heading || 'DuckDuckGo Instant Answer',
+            url: data.AbstractURL,
+            snippet: String(data.AbstractText).trim(),
+            source: 'instant_answer'
+          });
+        }
+
+        const ingestTopics = (topics) => {
+          if (!Array.isArray(topics) || results.length >= max) return;
+          for (const t of topics) {
+            if (results.length >= max) break;
+            if (Array.isArray(t?.Topics)) {
+              ingestTopics(t.Topics);
+            } else if (t?.FirstURL && t?.Text) {
+              addResult({
+                title: String(t.Text).split(' - ')[0].trim() || t.FirstURL,
+                url: String(t.FirstURL),
+                snippet: String(t.Text).trim(),
+                source: 'related_topic'
+              });
+            }
+          }
+        };
+
+        ingestTopics(data?.RelatedTopics);
+      }
+    } catch (_) {
+      // Continue with HTML fallback.
+    }
+
+    if (results.length < max) {
+      const htmlUrl = `https://duckduckgo.com/html/?q=${encodeURIComponent(q)}`;
+      const r = await fetch(htmlUrl, { signal: controller.signal, headers });
+      if (r.ok) {
+        const html = await r.text();
+        const anchorRe = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
+        let m;
+        while ((m = anchorRe.exec(html)) && results.length < max) {
+          const url = resolveDuckDuckGoHref(m[1]);
+          if (!url || seen.has(url)) continue;
+
+          const title = stripHtml(m[2]);
+          const tail = html.slice(m.index, m.index + 1200);
+          const snippetMatch = tail.match(/class="result__snippet"[^>]*>([\s\S]*?)<\//);
+          const snippet = snippetMatch ? stripHtml(snippetMatch[1]) : '';
+
+          addResult({
+            title: title || url,
+            url,
+            snippet,
+            source: 'web'
+          });
+        }
+      }
+    }
+
+    if (pagesToFetch > 0 && results.length > 0) {
+      const targets = results.slice(0, pagesToFetch);
+      await Promise.all(targets.map(async (item) => {
+        item.content = await fetchResultContent(item.url);
+      }));
+    }
+
+    const contentBlob = results.map((item, i) => {
+      const lines = [
+        `[${i + 1}] ${item.title || ''}`,
+        `URL: ${item.url || ''}`,
+        `Snippet: ${item.snippet || ''}`,
+      ];
+      if (item.content) lines.push(`Content: ${item.content}`);
+      return lines.join('\n');
+    }).join('\n\n---\n\n');
+
+    return {
+      query: q,
+      engine: 'duckduckgo',
+      results,
+      count: results.length,
+      contentBlob,
+      contentBlobChars: contentBlob.length,
+    };
+  } catch (e) {
+    return { query: q, engine: 'duckduckgo', results, count: results.length, error: e?.message || String(e) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function toChatMessages() {
   // Preserve tool call metadata for Chat Completions API
   return chatHistory.map((m) => {
@@ -593,6 +849,41 @@ async function startInteractive() {
     {
       type: 'function',
       function: {
+        name: 'fetch_url',
+        description: 'Fetch a URL and return parsed text content for model consumption.',
+        parameters: {
+          type: 'object',
+          properties: {
+            url: { type: 'string', description: 'Absolute http(s) URL to fetch.' },
+            timeoutMs: { type: 'number', description: 'Optional network timeout in milliseconds (1000-30000).', minimum: 1000, maximum: 30000 },
+            maxChars: { type: 'number', description: 'Maximum content characters to return (500-200000).', minimum: 500, maximum: 200000 },
+            includeHtml: { type: 'boolean', description: 'Include raw HTML in addition to parsed content.' }
+          },
+          required: ['url']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'web_search',
+        description: 'Search the web and return recent results with title, URL, and snippet.',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'Search query to look up on the web.' },
+            maxResults: { type: 'number', description: 'Maximum number of results to return (1-10).', minimum: 1, maximum: 10 },
+            timeoutMs: { type: 'number', description: 'Optional network timeout in milliseconds (1000-30000).', minimum: 1000, maximum: 30000 },
+            maxPages: { type: 'number', description: 'How many top result pages to fetch for content extraction (0-5).', minimum: 0, maximum: 5 },
+            maxContentChars: { type: 'number', description: 'Max extracted content characters per fetched page (500-12000).', minimum: 500, maximum: 12000 }
+          },
+          required: ['query']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
         name: 'run_command',
         description: 'Run a shell command in the project directory and return stdout/stderr/exitCode. Note: This is non-interactive; commands/scripts that require additional user input (prompts) will not work.',
         parameters: {
@@ -826,6 +1117,42 @@ async function startInteractive() {
     }
     try {
       switch (toolName) {
+        case 'fetch_url': {
+          const url = String(args?.url || '').trim();
+          if (!url) return JSON.stringify({ error: 'Missing url.' });
+          const ok = await askYesNo(`ChatGPT would like to access the web (fetch URL): ${url}`);
+          if (!ok) return JSON.stringify({ error: 'Permission denied by user.' });
+          const timeoutMs = Math.min(Math.max(Number(args?.timeoutMs) || 10000, 1000), 30000);
+          const maxChars = Math.min(Math.max(Number(args?.maxChars) || 12000, 500), 200000);
+          const includeHtml = !!args?.includeHtml;
+          if (debugEnabled) console.log(`[Tool call] fetch_url ${JSON.stringify({ url, timeoutMs, maxChars, includeHtml })}`);
+          logLine(`CALL fetch_url args=${JSON.stringify({ url, timeoutMs, maxChars, includeHtml })}`);
+          const out = await fetchUrlContent(url, { timeoutMs, maxChars, includeHtml });
+          const chars = out?.ok ? (out.contentChars || 0) : 0;
+          console.log(`[Fetch URL] ${out?.ok ? 'ok' : 'failed'} ${url}${out?.ok ? ` (${chars} chars)` : ''}`);
+          logLine(`RESULT fetch_url ok=${out?.ok ? 'yes' : 'no'} chars=${chars} error=${out?.error ? 'yes' : 'no'}`);
+          return JSON.stringify(out);
+        }
+        case 'web_search': {
+          const q = String(args?.query || '').trim();
+          if (!q) return JSON.stringify({ error: 'Missing query.' });
+          const netConsent = runLocalTool._netConsent === true;
+          if (!netConsent) {
+            const ok = await askYesNo(`ChatGPT would like to access the web (search): ${q}`);
+            if (!ok) return JSON.stringify({ error: 'Permission denied by user.' });
+            runLocalTool._netConsent = true;
+          }
+          const maxResults = Math.min(Math.max(Number(args?.maxResults) || 5, 1), 10);
+          const timeoutMs = Math.min(Math.max(Number(args?.timeoutMs) || 10000, 1000), 30000);
+          const maxPages = Math.min(Math.max(Number(args?.maxPages) || 3, 0), 5);
+          const maxContentChars = Math.min(Math.max(Number(args?.maxContentChars) || 3000, 500), 12000);
+          if (debugEnabled) console.log(`[Tool call] web_search ${JSON.stringify({ query: q, maxResults, timeoutMs, maxPages, maxContentChars })}`);
+          logLine(`CALL web_search args=${JSON.stringify({ query: q, maxResults, timeoutMs, maxPages, maxContentChars })}`);
+          const out = await runWebSearch(q, { maxResults, timeoutMs, maxPages, maxContentChars });
+          console.log(`[Web search] ${out.count || 0} result(s) for "${q}"`);
+          logLine(`RESULT web_search count=${out.count || 0} blob_chars=${out.contentBlobChars || 0} error=${out.error ? 'yes' : 'no'}`);
+          return JSON.stringify(out);
+        }
         case 'run_command': {
           const cmd = args?.command || '';
           const ok = await askYesNo(`ChatGPT would like to run: ${cmd}`);
@@ -1476,10 +1803,12 @@ async function startInteractive() {
       const parts = input.trim().split(/\s+/);
       const sub = parts[1] || '';
       const cache = (runLocalTool._permCache ||= { read: new Set(), write: new Set() });
+      const net = runLocalTool._netConsent === true;
       if (sub === 'list' || sub === '') {
         const read = Array.from(cache.read);
         const write = Array.from(cache.write);
         console.log('[Permissions]');
+        console.log(`  network (${net ? 'granted' : 'not granted'})`);
         console.log(`  read (${read.length})`);
         for (const p of read) console.log(`   - ${p}`);
         console.log(`  write (${write.length})`);
@@ -1487,6 +1816,7 @@ async function startInteractive() {
       } else if (sub === 'clear') {
         cache.read.clear();
         cache.write.clear();
+        runLocalTool._netConsent = false;
         console.log('[Cleared cached permissions]');
       } else {
         console.error('Usage: /perms [list|clear]');
@@ -1617,6 +1947,7 @@ async function startInteractive() {
       const cache = (runLocalTool._permCache ||= { read: new Set(), write: new Set() });
       cache.read.clear();
       cache.write.clear();
+      runLocalTool._netConsent = false;
       debugEnabled = false;
       logging.enabled = false;
       await saveSession();
@@ -1630,6 +1961,7 @@ async function startInteractive() {
       const cache = (runLocalTool._permCache ||= { read: new Set(), write: new Set() });
       cache.read.clear();
       cache.write.clear();
+      runLocalTool._netConsent = false;
       debugEnabled = false;
       logging.enabled = false;
       console.log('[Restarted: cleared screen and tool state]');
