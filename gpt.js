@@ -47,6 +47,18 @@ function getDefaultModel() {
   return cfg.defaultModel || "gpt-4.1-mini";
 }
 
+function getDefaultFallbackReasoning() {
+  const cfg = readConfig();
+  return cfg.fallbackReasoning === true;
+}
+
+function parseTrueFalse(value) {
+  const v = String(value || '').trim().toLowerCase();
+  if (v === 'true') return true;
+  if (v === 'false') return false;
+  throw new Error('Expected true or false.');
+}
+
 program
   .name('gpt')
   .description('Simple ChatGPT CLI')
@@ -57,6 +69,9 @@ program
   .option('-d, --dev', 'Append prompt with dev rules for output')
   .option('-m, --model <id>', 'The model to prompt', getDefaultModel())
   .option('--set-default-model <id>', 'Set and save the default model, then exit')
+  .option('--reasoning <true/false>', 'Enable fallback reasoning layer for non-reasoning models', parseTrueFalse, getDefaultFallbackReasoning())
+  .option('--show-reasoning <true/false>', 'Ask model to include visible reasoning before the final answer', parseTrueFalse, false)
+  .option('--set-default-reasoning <trueOrFalse>', 'Set and save default reasoning mode (true/false), then exit')
   .option('-t, --temperature <number>', 'Sampling temperature (0-2)', (v) => parseFloat(v))
   .option('--max-tokens <number>', 'Max output tokens', (v) => parseInt(v, 10))
   .option('-q, --quiet', 'Will not print response')
@@ -208,7 +223,50 @@ function createSpinner(text = '') {
 }
 
 function buildUserContent(text) {
-  return (options.in ? fileData + "\n" : "") + text + (options.dev ? "\nDon't respond with anything other than code. Don't include any markdown." : "");
+  const base = (options.in ? fileData + "\n" : "") + text;
+  const withReasoning = maybeApplyFallbackReasoningLayer(base);
+  const withVisibleReasoning = maybeApplyVisibleReasoningLayer(withReasoning);
+  return withVisibleReasoning + (options.dev ? "\nDon't respond with anything other than code. Don't include any markdown." : "");
+}
+
+function isReasoningModel(model) {
+  const m = String(model || '').toLowerCase();
+  if (!m) return false;
+  if (/\bo[134](?:\b|[-_])/i.test(m)) return true;
+  if (m.startsWith('gpt-5')) return true;
+  if (m.includes('reason')) return true;
+  return false;
+}
+
+function maybeApplyFallbackReasoningLayer(text) {
+  if (!options.reasoning || isReasoningModel(options.model)) return text;
+
+  return [
+    'Use a structured internal reasoning process before writing your final answer.',
+    'Keep that internal reasoning private; do not reveal hidden chain-of-thought.',
+    'Then produce a concise, well-justified final answer with any assumptions and checks.',
+    '',
+    'User request:',
+    text,
+  ].join('\n');
+}
+
+function maybeApplyVisibleReasoningLayer(text) {
+  if (!options.showReasoning) return text;
+
+  return [
+    text,
+    '',
+    'Output format requirement:',
+    '1) Start with a section titled "Reasoning" and provide detailed step-by-step reasoning.',
+    '2) Then provide a section titled "Final Answer" with the final result only.',
+    'Do not summarize the reasoning; show the full reasoning before the final answer.',
+  ].join('\n');
+}
+
+function getFallbackReasoningStateLabel() {
+  if (!options.reasoning) return 'off';
+  return isReasoningModel(options.model) ? 'on (inactive for reasoning model)' : 'on';
 }
 
 function decodeHtmlEntities(input) {
@@ -778,7 +836,7 @@ async function startInteractive() {
     const permsSubs = ['list','clear'];
     const logSubs = ['on','off','set'];
     const debugSubs = ['on','off'];
-    const modelSubs = ['set','temp','maxtokens','systemmsg','systemclear'];
+    const modelSubs = ['set','temp','maxtokens','reasoning','showreasoning','systemmsg','systemclear'];
     const diffSubs = ['on','off','threshold','maxlines'];
 
     // File path completions for /save and /log set
@@ -1805,7 +1863,7 @@ async function startInteractive() {
       console.log('  /perms [list|clear]  View or clear cached file permissions');
       console.log('  /log [on|off|set <file>]  Log tool calls and args to file');
       console.log('  /debug [on|off]      Print tool calls and command outputs');
-      console.log('  /model [set <id>|temp <n>|maxtokens <n>|systemmsg <text>|systemclear]');
+      console.log('  /model [set <id>|temp <n>|maxtokens <n>|reasoning <true|false>|showreasoning <true|false>|systemmsg <text>|systemclear]');
       console.log('  /retry               Retry the last assistant response');
       console.log('  /edit                Edit last user message and resend');
       console.log('  /reset               Clear chat history and tool state');
@@ -1990,7 +2048,7 @@ async function startInteractive() {
         const sys = chatHistory.find(m => m.role === 'system');
         const endpointKind = getEndpointForModel(options.model);
         const endpointLabel = endpointKind === 'chat' ? '/v1/chat/completions' : (endpointKind === 'completions' ? '/v1/completions' : '/v1/responses');
-        console.log(`[Model=${options.model}] [endpoint=${endpointLabel}] [temp=${typeof options.temperature === 'number' ? options.temperature : 'default'}] [maxTokens=${typeof options.maxTokens === 'number' ? options.maxTokens : 'default'}]`);
+        console.log(`[Model=${options.model}] [endpoint=${endpointLabel}] [temp=${typeof options.temperature === 'number' ? options.temperature : 'default'}] [maxTokens=${typeof options.maxTokens === 'number' ? options.maxTokens : 'default'}] [fallbackReasoning=${getFallbackReasoningStateLabel()}] [showReasoning=${options.showReasoning ? 'on' : 'off'}]`);
         console.log(`System: ${sys ? (sys.content || '').slice(0, 120) + ((sys.content || '').length > 120 ? '…' : '') : '(none)'}`);
       } else if (sub === 'set') {
         const id = parts[2];
@@ -2009,6 +2067,30 @@ async function startInteractive() {
         const v = parseInt(parts[2], 10);
         if (Number.isNaN(v)) console.log('Usage: /model maxtokens <number>');
         else { options.maxTokens = v; console.log(`[Max tokens -> ${v}]`); }
+      } else if (sub === 'reasoning') {
+        let parsed;
+        try {
+          parsed = parseTrueFalse(parts[2]);
+        } catch (_) {
+          parsed = null;
+        }
+        if (parsed === null) console.log('Usage: /model reasoning <true|false>');
+        else {
+          options.reasoning = parsed;
+          console.log(`[Fallback reasoning -> ${getFallbackReasoningStateLabel()}]`);
+        }
+      } else if (sub === 'showreasoning') {
+        let parsed;
+        try {
+          parsed = parseTrueFalse(parts[2]);
+        } catch (_) {
+          parsed = null;
+        }
+        if (parsed === null) console.log('Usage: /model showreasoning <true|false>');
+        else {
+          options.showReasoning = parsed;
+          console.log(`[Show reasoning -> ${options.showReasoning ? 'on' : 'off'}]`);
+        }
       } else if (sub === 'systemmsg') {
         const text = raw.replace(/^\/model\s+systemmsg\s*/, '');
         const idx = chatHistory.findIndex(m => m.role === 'system');
@@ -2021,7 +2103,7 @@ async function startInteractive() {
         await saveSession();
         console.log('[System message cleared]');
       } else {
-        console.log('Usage: /model [set <id>|temp <n>|maxtokens <n>|systemmsg <text>|systemclear]');
+        console.log('Usage: /model [set <id>|temp <n>|maxtokens <n>|reasoning <true|false>|showreasoning <true|false>|systemmsg <text>|systemclear]');
       }
       continue;
     }
@@ -2101,6 +2183,20 @@ async function main() {
     const ok = writeConfig(cfg);
     if (ok) {
       console.log(`Default model set to ${options.setDefaultModel}`);
+      process.exit(0);
+    } else {
+      process.exit(1);
+    }
+    return;
+  }
+
+  if (options.setDefaultReasoning !== undefined) {
+    const parsed = options.setDefaultReasoning;
+    const cfg = readConfig();
+    cfg.fallbackReasoning = parsed;
+    const ok = writeConfig(cfg);
+    if (ok) {
+      console.log(`Default fallback reasoning set to ${parsed ? 'on' : 'off'}`);
       process.exit(0);
     } else {
       process.exit(1);
