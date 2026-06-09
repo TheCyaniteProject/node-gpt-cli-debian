@@ -9,7 +9,40 @@ project_dir="$(cd "$script_dir/.." && pwd)"
 #   -y                    -> skip API key prompt entirely
 #   --api-key <key>       -> set OPENAI_API_KEY without prompting
 #   --api-key=<key>       -> same as above
+#   --lms-port <port>     -> set LM Studio base URL port without prompting
+#   --lms-port=<port>     -> same as above
 API_KEY_ARG=""
+LMS_PORT_ARG=""
+
+is_valid_port() {
+    local p="$1"
+    [[ "$p" =~ ^[0-9]+$ ]] || return 1
+    (( p >= 1 && p <= 65535 )) || return 1
+    return 0
+}
+
+set_profile_var() {
+    local var_name="$1"
+    local var_value="$2"
+    local comment="$3"
+    local escaped_value
+    escaped_value=$(printf "%s" "$var_value" | sed "s/'/'\"'\"'/g")
+    local var_line="export ${var_name}='${escaped_value}'"
+
+    touch "$target"
+    if grep -q "^export ${var_name}=" "$target" >/dev/null 2>&1; then
+        sed -i "s|^export ${var_name}=.*$|${var_line}|" "$target"
+        echo "Updated ${var_name} in $target"
+    else
+        printf "\n# %s\n%s\n" "$comment" "$var_line" >> "$target"
+        echo "Added ${var_name} to $target"
+    fi
+
+    if [ "$(id -u)" -eq 0 ] && [ "$target" = "/etc/profile.d/node-gpt-cli.sh" ]; then
+        chmod 644 "$target"
+    fi
+}
+
 if [ "$#" -gt 0 ]; then
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -28,6 +61,19 @@ if [ "$#" -gt 0 ]; then
                     exit 2
                 fi
                 API_KEY_ARG="$1"
+                shift
+                ;;
+            --lms-port=*)
+                LMS_PORT_ARG="${1#*=}"
+                shift
+                ;;
+            --lms-port)
+                shift
+                if [ "$#" -eq 0 ]; then
+                    echo "Error: --lms-port requires a value" >&2
+                    exit 2
+                fi
+                LMS_PORT_ARG="$1"
                 shift
                 ;;
             *)
@@ -91,40 +137,7 @@ fi
 #   - -y or env SKIP_API_PROMPT=1: skip prompting entirely (do not set key)
 #   - --api-key <key>: set key without prompting
 if [ -n "${API_KEY_ARG:-}" ]; then
-    # Sanitize single quotes for safe single-quoted export
-    sanitized_key=$(printf "%s" "$API_KEY_ARG" | sed "s/'/'\"'\"'/g")
-    key_line="export OPENAI_API_KEY='${sanitized_key}'"
-
-    # Ensure target is set from the PATH section above; then write/update key there
-    if [ -z "${target:-}" ]; then
-        # Fallback selection (should not happen, but be safe)
-        if [ "$(id -u)" -eq 0 ]; then
-            target="/etc/profile.d/node-gpt-cli.sh"
-        else
-            if [ -f "$HOME/.profile" ]; then
-                target="$HOME/.profile"
-            else
-                target="$HOME/.bash_profile"
-            fi
-        fi
-    fi
-
-    # Make sure the file exists before editing/appending
-    touch "$target"
-
-    if grep -q '^export OPENAI_API_KEY=' "$target" >/dev/null 2>&1; then
-        # Replace existing definition
-        sed -i "s|^export OPENAI_API_KEY=.*$|${key_line}|" "$target"
-        echo "Updated OPENAI_API_KEY in $target"
-    else
-        printf "\n# OpenAI API key for node-gpt-cli\n%s\n" "$key_line" >> "$target"
-        echo "Added OPENAI_API_KEY to $target"
-    fi
-
-    # Ensure readable permissions for profile.d when root
-    if [ "$(id -u)" -eq 0 ] && [ "$target" = "/etc/profile.d/node-gpt-cli.sh" ]; then
-        chmod 644 "$target"
-    fi
+    set_profile_var "OPENAI_API_KEY" "$API_KEY_ARG" "OpenAI API key for node-gpt-cli"
 elif [ "${SKIP_API_PROMPT:-0}" = "1" ]; then
     echo "Skipping OPENAI_API_KEY prompt (-y/SKIP_API_PROMPT provided)"
 else
@@ -144,41 +157,43 @@ else
     fi
 
     if [ -n "${OPENAI_API_KEY_INPUT:-}" ] && [ "${OPENAI_API_KEY_INPUT}" != "-y" ]; then
-        # Sanitize single quotes for safe single-quoted export
-        sanitized_key=$(printf "%s" "$OPENAI_API_KEY_INPUT" | sed "s/'/'\"'\"'/g")
-        key_line="export OPENAI_API_KEY='${sanitized_key}'"
-
-        # Ensure target is set from the PATH section above; then write/update key there
-        if [ -z "${target:-}" ]; then
-            # Fallback selection (should not happen, but be safe)
-            if [ "$(id -u)" -eq 0 ]; then
-                target="/etc/profile.d/node-gpt-cli.sh"
-            else
-                if [ -f "$HOME/.profile" ]; then
-                    target="$HOME/.profile"
-                else
-                    target="$HOME/.bash_profile"
-                fi
-            fi
-        fi
-
-        # Make sure the file exists before editing/appending
-        touch "$target"
-
-        if grep -q '^export OPENAI_API_KEY=' "$target" >/dev/null 2>&1; then
-            # Replace existing definition
-            sed -i "s|^export OPENAI_API_KEY=.*$|${key_line}|" "$target"
-            echo "Updated OPENAI_API_KEY in $target"
-        else
-            printf "\n# OpenAI API key for node-gpt-cli\n%s\n" "$key_line" >> "$target"
-            echo "Added OPENAI_API_KEY to $target"
-        fi
-
-        # Ensure readable permissions for profile.d when root
-        if [ "$(id -u)" -eq 0 ] && [ "$target" = "/etc/profile.d/node-gpt-cli.sh" ]; then
-            chmod 644 "$target"
-        fi
+        set_profile_var "OPENAI_API_KEY" "$OPENAI_API_KEY_INPUT" "OpenAI API key for node-gpt-cli"
     else
         echo "Skipping OPENAI_API_KEY configuration"
+    fi
+fi
+
+# Optionally set LM_STUDIO_BASE_URL permanently
+if [ -n "${LMS_PORT_ARG:-}" ]; then
+    if ! is_valid_port "$LMS_PORT_ARG"; then
+        echo "Error: --lms-port must be an integer between 1 and 65535" >&2
+        exit 2
+    fi
+    set_profile_var "LM_STUDIO_BASE_URL" "http://127.0.0.1:${LMS_PORT_ARG}/v1" "LM Studio base URL for node-gpt-cli"
+elif [ "${SKIP_API_PROMPT:-0}" = "1" ]; then
+    echo "Skipping LM Studio port prompt (-y/SKIP_API_PROMPT provided)"
+else
+    echo
+    prompt_msg="Enter LM Studio port (leave blank to skip, default server is 1234): "
+
+    if [ -r "/dev/tty" ] && [ -w "/dev/tty" ]; then
+        printf "%s" "$prompt_msg" > /dev/tty
+        IFS= read -r LMS_PORT_INPUT < /dev/tty || LMS_PORT_INPUT=""
+    elif [ -t 0 ]; then
+        printf "%s" "$prompt_msg"
+        IFS= read -r LMS_PORT_INPUT || LMS_PORT_INPUT=""
+    else
+        echo "No interactive terminal available; skipping LM Studio base URL configuration (pass --lms-port to set it non-interactively)" >&2
+        LMS_PORT_INPUT=""
+    fi
+
+    if [ -n "${LMS_PORT_INPUT:-}" ]; then
+        if ! is_valid_port "$LMS_PORT_INPUT"; then
+            echo "Invalid port. Skipping LM Studio configuration." >&2
+        else
+            set_profile_var "LM_STUDIO_BASE_URL" "http://127.0.0.1:${LMS_PORT_INPUT}/v1" "LM Studio base URL for node-gpt-cli"
+        fi
+    else
+        echo "Skipping LM Studio base URL configuration"
     fi
 fi

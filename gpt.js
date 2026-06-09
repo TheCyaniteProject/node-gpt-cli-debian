@@ -9,7 +9,49 @@ import { fileURLToPath } from "url";
 import { spawn } from "child_process";
 
 const program = new Command();
-const client = new OpenAI();
+const openAiClient = new OpenAI();
+let lmStudioClient;
+
+function getLmStudioBaseUrl() {
+  return process.env.LM_STUDIO_BASE_URL || 'http://127.0.0.1:1234/v1';
+}
+
+function getLmStudioClient() {
+  if (!lmStudioClient) {
+    lmStudioClient = new OpenAI({
+      baseURL: getLmStudioBaseUrl(),
+      apiKey: process.env.LM_STUDIO_API_KEY || process.env.OPENAI_API_KEY || 'lm-studio',
+    });
+  }
+  return lmStudioClient;
+}
+
+function resolveModelTarget(modelId) {
+  const raw = String(modelId || '').trim();
+  if (/^lms:/i.test(raw)) {
+    const stripped = raw.replace(/^lms:/i, '').trim();
+    if (!stripped) {
+      throw new Error('LM Studio model prefix requires a model name, for example: lms:gemma-3');
+    }
+    return {
+      provider: 'lmstudio',
+      displayModel: raw,
+      model: stripped,
+      client: getLmStudioClient(),
+    };
+  }
+
+  return {
+    provider: 'openai',
+    displayModel: raw,
+    model: raw,
+    client: openAiClient,
+  };
+}
+
+function isLmStudioModel(modelId) {
+  return /^lms:/i.test(String(modelId || '').trim());
+}
 
 // Configuration helpers for default model persistence
 function getConfigDir() {
@@ -59,6 +101,13 @@ function parseTrueFalse(value) {
   throw new Error('Expected true or false.');
 }
 
+function parseOnOff(value) {
+  const v = String(value || '').trim().toLowerCase();
+  if (v === 'on') return true;
+  if (v === 'off') return false;
+  throw new Error('Expected on or off.');
+}
+
 program
   .name('gpt')
   .description('Simple ChatGPT CLI')
@@ -71,7 +120,8 @@ program
   .option('--set-default-model <id>', 'Set and save the default model, then exit')
   .option('--reasoning <true/false>', 'Enable fallback reasoning layer for non-reasoning models', parseTrueFalse, getDefaultFallbackReasoning())
   .option('--show-reasoning <true/false>', 'Ask model to include visible reasoning before the final answer', parseTrueFalse, false)
-  .option('--set-default-reasoning <trueOrFalse>', 'Set and save default reasoning mode (true/false), then exit')
+  .option('--tools <true/false>', 'Enable or disable tool-calling in interactive chat', parseTrueFalse, true)
+  .option('--set-default-reasoning <true/false>', 'Set and save default reasoning mode (true/false), then exit')
   .option('-t, --temperature <number>', 'Sampling temperature (0-2)', (v) => parseFloat(v))
   .option('--max-tokens <number>', 'Max output tokens', (v) => parseInt(v, 10))
   .option('-q, --quiet', 'Will not print response')
@@ -224,9 +274,7 @@ function createSpinner(text = '') {
 
 function buildUserContent(text) {
   const base = (options.in ? fileData + "\n" : "") + text;
-  const withReasoning = maybeApplyFallbackReasoningLayer(base);
-  const withVisibleReasoning = maybeApplyVisibleReasoningLayer(withReasoning);
-  return withVisibleReasoning + (options.dev ? "\nDon't respond with anything other than code. Don't include any markdown." : "");
+  return base + (options.dev ? "\nDon't respond with anything other than code. Don't include any markdown." : "");
 }
 
 function isReasoningModel(model) {
@@ -238,30 +286,26 @@ function isReasoningModel(model) {
   return false;
 }
 
-function maybeApplyFallbackReasoningLayer(text) {
-  if (!options.reasoning || isReasoningModel(options.model)) return text;
+function formatAssistantOutputForConsole(text, reasoningNotes = '', includeReasoning = true) {
+  const raw = String(text || '');
+  if (!raw) return raw;
+  if (!options.showReasoning) return raw;
 
-  return [
-    'Use a structured internal reasoning process before writing your final answer.',
-    'Keep that internal reasoning private; do not reveal hidden chain-of-thought.',
-    'Then produce a concise, well-justified final answer with any assumptions and checks.',
-    '',
-    'User request:',
-    text,
-  ].join('\n');
+  const notes = String(reasoningNotes || '').trim() || '(not available)';
+  const cleanedAnswer = raw.replace(/^\s*Final Answer:\s*/i, '').trim();
+
+  if (!includeReasoning) {
+    return `Final Answer:\n${cleanedAnswer}`;
+  }
+
+  return `[Reasoning:\n${notes} ]\nFinal Answer:\n${cleanedAnswer}`;
 }
 
-function maybeApplyVisibleReasoningLayer(text) {
-  if (!options.showReasoning) return text;
-
-  return [
-    text,
-    '',
-    'Output format requirement:',
-    '1) Start with a section titled "Reasoning" and provide detailed step-by-step reasoning.',
-    '2) Then provide a section titled "Final Answer" with the final result only.',
-    'Do not summarize the reasoning; show the full reasoning before the final answer.',
-  ].join('\n');
+function printReasoningAsSoonAsReady(reasoningNotes = '') {
+  const notes = String(reasoningNotes || '').trim();
+  if (!options.showReasoning || options.quiet || !notes) return false;
+  console.log(`[Reasoning:\n${notes} ]`);
+  return true;
 }
 
 function getFallbackReasoningStateLabel() {
@@ -540,6 +584,7 @@ function toChatMessages() {
 }
 
 function inferEndpointFromModel(model) {
+  if (isLmStudioModel(model)) return 'chat';
   const m = String(model || '').toLowerCase();
   if (!m) return 'chat';
   if (m.includes('codex')) return 'responses';
@@ -549,10 +594,12 @@ function inferEndpointFromModel(model) {
 }
 
 function getEndpointForModel(model) {
+  if (isLmStudioModel(model)) return 'chat';
   return modelEndpointOverrides.get(model) || inferEndpointFromModel(model);
 }
 
 function rememberEndpointForModel(model, endpoint, reason) {
+  if (isLmStudioModel(model)) return;
   modelEndpointOverrides.set(model, endpoint);
   const key = `${model}|${endpoint}`;
   if (!endpointSwitchNotified.has(key)) {
@@ -602,8 +649,9 @@ function requestSamplingOptions() {
 }
 
 async function requestChatCompletion({ model, messages, stream = false, tools, requestOptions }) {
-  return await client.chat.completions.create({
-    model,
+  const target = resolveModelTarget(model);
+  return await target.client.chat.completions.create({
+    model: target.model,
     messages,
     tools,
     ...requestSamplingOptions(),
@@ -612,8 +660,9 @@ async function requestChatCompletion({ model, messages, stream = false, tools, r
 }
 
 async function requestTextCompletion({ model, messages, stream = false, requestOptions }) {
-  return await client.completions.create({
-    model,
+  const target = resolveModelTarget(model);
+  return await target.client.completions.create({
+    model: target.model,
     prompt: buildCompletionPrompt(messages),
     ...requestSamplingOptions(),
     ...(stream ? { stream: true } : {}),
@@ -621,6 +670,7 @@ async function requestTextCompletion({ model, messages, stream = false, requestO
 }
 
 async function requestResponseApi({ model, messages, input, tools, previousResponseId, requestOptions }) {
+  const target = resolveModelTarget(model);
   const responseTools = Array.isArray(tools)
     ? tools.map((tool) => {
         if (tool?.type === 'function' && tool?.function?.name) {
@@ -636,14 +686,88 @@ async function requestResponseApi({ model, messages, input, tools, previousRespo
     : undefined;
 
   const payload = {
-    model,
+    model: target.model,
     input: input !== undefined ? input : buildCompletionPrompt(messages),
     temperature: typeof options.temperature === 'number' && !Number.isNaN(options.temperature) ? options.temperature : undefined,
     max_output_tokens: typeof options.maxTokens === 'number' && !Number.isNaN(options.maxTokens) ? options.maxTokens : undefined,
     ...(Array.isArray(responseTools) && responseTools.length ? { tools: responseTools } : {}),
     ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
   };
-  return await client.responses.create(payload, requestOptions);
+  return await target.client.responses.create(payload, requestOptions);
+}
+
+function shouldUseTwoPassFallbackReasoning(model) {
+  return options.reasoning && !isReasoningModel(model);
+}
+
+function injectSystemMessage(messages, message) {
+  if (!message) return messages;
+  const next = Array.isArray(messages) ? [...messages] : [];
+  let insertAt = 0;
+  while (insertAt < next.length && next[insertAt]?.role === 'system') insertAt += 1;
+  next.splice(insertAt, 0, message);
+  return next;
+}
+
+async function requestPlainModelText({ model, messages, requestOptions }) {
+  let endpoint = getEndpointForModel(model);
+
+  while (true) {
+    try {
+      if (endpoint === 'chat') {
+        const completion = await requestChatCompletion({ model, messages, stream: false, requestOptions });
+        return { text: (completion?.choices?.[0]?.message?.content || '').trim(), endpoint };
+      }
+      if (endpoint === 'completions') {
+        const completion = await requestTextCompletion({ model, messages, stream: false, requestOptions });
+        return { text: (completion?.choices?.[0]?.text || '').trim(), endpoint };
+      }
+      const response = await requestResponseApi({ model, messages, requestOptions });
+      return { text: (response?.output_text || '').trim(), endpoint };
+    } catch (err) {
+      if (!isLmStudioModel(model) && endpoint === 'chat' && shouldFallbackToCompletions(err)) {
+        rememberEndpointForModel(model, 'completions', 'chat endpoint rejected this model');
+        endpoint = 'completions';
+        continue;
+      }
+      if (!isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToChat(err)) {
+        rememberEndpointForModel(model, 'chat', 'completions endpoint rejected this model');
+        endpoint = 'chat';
+        continue;
+      }
+      if (!isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToResponses(err)) {
+        rememberEndpointForModel(model, 'responses', 'completions endpoint failed; using responses API');
+        endpoint = 'responses';
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function maybeGenerateFallbackReasoningMessage({ model, messages, requestOptions }) {
+  if (!shouldUseTwoPassFallbackReasoning(model)) return { message: null, notes: '' };
+
+  const reasoningPrompt = {
+    role: 'system',
+    content: [
+      'Think step by step about the user request.',
+      'Return short reasoning notes only. Do not answer the user directly.',
+    ].join('\n'),
+  };
+
+  const reasoningMessages = injectSystemMessage(messages, reasoningPrompt);
+  const { text: reasoningNotes } = await requestPlainModelText({ model, messages: reasoningMessages, requestOptions });
+  const notes = String(reasoningNotes || '').trim();
+  if (!notes) return { message: null, notes: '' };
+
+  return {
+    message: {
+      role: 'system',
+      content: `Use these reasoning notes to answer the user.\n\n${notes}`,
+    },
+    notes,
+  };
 }
 
 function getResponseToolCalls(response) {
@@ -660,11 +784,19 @@ async function chatOnce(userInput) {
   chatHistory.push({ role: 'user', content: buildUserContent(userInput) });
 
   try {
-    const messages = toChatMessages();
     const model = options.model;
+    const baseMessages = toChatMessages();
+    const fallbackReasoning = await maybeGenerateFallbackReasoningMessage({
+      model,
+      messages: baseMessages,
+    });
+    const fallbackReasoningMessage = fallbackReasoning?.message || null;
+    const fallbackReasoningNotes = fallbackReasoning?.notes || '';
+    const reasoningPrintedEarly = printReasoningAsSoonAsReady(fallbackReasoningNotes);
+    const messages = injectSystemMessage(baseMessages, fallbackReasoningMessage);
     let endpoint = getEndpointForModel(model);
 
-    const streamingEnabled = options.stream && !options.dev; // disable streaming when dev mode to allow clean output
+    const streamingEnabled = options.stream && !options.dev && !options.showReasoning; // disable streaming when formatting visible reasoning output
     if (streamingEnabled) {
       // Stream tokens as they arrive
       const spinner = createSpinner().start();
@@ -680,7 +812,7 @@ async function chatOnce(userInput) {
           response = await requestResponseApi({ model, messages });
         }
       } catch (err) {
-        if (endpoint === 'chat' && shouldFallbackToCompletions(err)) {
+        if (!isLmStudioModel(model) && endpoint === 'chat' && shouldFallbackToCompletions(err)) {
           rememberEndpointForModel(model, 'completions', 'chat endpoint rejected this model');
           endpoint = 'completions';
           try {
@@ -694,11 +826,11 @@ async function chatOnce(userInput) {
               throw e2;
             }
           }
-        } else if (endpoint === 'completions' && shouldFallbackToChat(err)) {
+        } else if (!isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToChat(err)) {
           rememberEndpointForModel(model, 'chat', 'completions endpoint rejected this model');
           endpoint = 'chat';
           stream = await requestChatCompletion({ model, messages, stream: true });
-        } else if (endpoint === 'completions' && shouldFallbackToResponses(err)) {
+        } else if (!isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToResponses(err)) {
           rememberEndpointForModel(model, 'responses', 'completions endpoint failed; using responses API');
           endpoint = 'responses';
           response = await requestResponseApi({ model, messages });
@@ -715,7 +847,7 @@ async function chatOnce(userInput) {
             .replace(/^```[a-zA-Z0-9_-]*\s*\n?/, '')
             .replace(/\n?```$/, '');
         }
-        if (!options.quiet) console.log(reply);
+        if (!options.quiet) console.log(formatAssistantOutputForConsole(reply, fallbackReasoningNotes, !reasoningPrintedEarly));
         chatHistory.push({ role: 'assistant', content: reply });
         await saveSession();
         if (options.out) fs.writeFileSync(options.out, reply);
@@ -759,7 +891,7 @@ async function chatOnce(userInput) {
           response = await requestResponseApi({ model, messages });
         }
       } catch (err) {
-        if (endpoint === 'chat' && shouldFallbackToCompletions(err)) {
+        if (!isLmStudioModel(model) && endpoint === 'chat' && shouldFallbackToCompletions(err)) {
           rememberEndpointForModel(model, 'completions', 'chat endpoint rejected this model');
           endpoint = 'completions';
           try {
@@ -773,11 +905,11 @@ async function chatOnce(userInput) {
               throw e2;
             }
           }
-        } else if (endpoint === 'completions' && shouldFallbackToChat(err)) {
+        } else if (!isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToChat(err)) {
           rememberEndpointForModel(model, 'chat', 'completions endpoint rejected this model');
           endpoint = 'chat';
           completion = await requestChatCompletion({ model, messages, stream: false });
-        } else if (endpoint === 'completions' && shouldFallbackToResponses(err)) {
+        } else if (!isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToResponses(err)) {
           rememberEndpointForModel(model, 'responses', 'completions endpoint failed; using responses API');
           endpoint = 'responses';
           response = await requestResponseApi({ model, messages });
@@ -797,7 +929,7 @@ async function chatOnce(userInput) {
           .replace(/\n?```$/, '');
       }
 
-      if (!options.quiet) console.log(reply);
+      if (!options.quiet) console.log(formatAssistantOutputForConsole(reply, fallbackReasoningNotes, !reasoningPrintedEarly));
       chatHistory.push({ role: 'assistant', content: reply });
       await saveSession();
       if (options.out) fs.writeFileSync(options.out, reply);
@@ -836,7 +968,7 @@ async function startInteractive() {
     const permsSubs = ['list','clear'];
     const logSubs = ['on','off','set'];
     const debugSubs = ['on','off'];
-    const modelSubs = ['set','temp','maxtokens','reasoning','showreasoning','systemmsg','systemclear'];
+    const modelSubs = ['set','temp','maxtokens','reasoning','showreasoning','tools','systemmsg','systemclear'];
     const diffSubs = ['on','off','threshold','maxlines'];
 
     // File path completions for /save and /log set
@@ -1182,7 +1314,7 @@ async function startInteractive() {
       : source;
 
     try {
-      const summaryResponse = await client.responses.create({
+      const summaryResponse = await openAiClient.responses.create({
         model: 'gpt-5-nano',
         input: [
           {
@@ -1664,18 +1796,32 @@ async function startInteractive() {
     // Note: caller may attach an AbortController through arguments via binding/closure
     const controller = runModelWithTools._controller;
     const model = options.model;
+    const toolsEnabled = options.tools !== false;
+    const baseMessages = toChatMessages();
+    const fallbackReasoning = await maybeGenerateFallbackReasoningMessage({
+      model,
+      messages: baseMessages,
+      requestOptions: controller ? { signal: controller.signal } : undefined,
+    });
+    const fallbackReasoningMessage = fallbackReasoning?.message || null;
+    const fallbackReasoningNotes = fallbackReasoning?.notes || '';
+    const reasoningPrintedEarly = printReasoningAsSoonAsReady(fallbackReasoningNotes);
+    const buildMessages = () => injectSystemMessage(toChatMessages(), fallbackReasoningMessage);
     let endpoint = getEndpointForModel(model);
     if (endpoint === 'completions') {
       if (!options.quiet) {
         const endpointLabel = '/v1/completions';
-        console.log(`[Info] This model uses ${endpointLabel}; tool-calling is unavailable in interactive mode for this model.`);
+        const why = toolsEnabled
+          ? 'tool-calling is unavailable in interactive mode for this model.'
+          : 'tools are currently disabled.';
+        console.log(`[Info] This model uses ${endpointLabel}; ${why}`);
       }
       const spinner = createSpinner().start();
       let completion;
       try {
         completion = await requestTextCompletion({
           model,
-          messages: toChatMessages(),
+          messages: buildMessages(),
           stream: false,
           requestOptions: controller ? { signal: controller.signal } : undefined,
         });
@@ -1690,7 +1836,7 @@ async function startInteractive() {
         spinner.stop();
       }
       const reply = (completion.choices?.[0]?.text || '').trim();
-      if (!options.quiet && reply) console.log(reply);
+      if (!options.quiet && reply) console.log(formatAssistantOutputForConsole(reply, fallbackReasoningNotes, !reasoningPrintedEarly));
       chatHistory.push({ role: 'assistant', content: reply });
       await saveSession();
       if (options.out) fs.writeFileSync(options.out, reply);
@@ -1702,8 +1848,8 @@ async function startInteractive() {
       try {
         response = await requestResponseApi({
           model,
-          messages: toChatMessages(),
-          tools: toolDefinitions,
+          messages: buildMessages(),
+          tools: toolsEnabled ? toolDefinitions : undefined,
           requestOptions: controller ? { signal: controller.signal } : undefined,
         });
       } finally {
@@ -1735,7 +1881,7 @@ async function startInteractive() {
           response = await requestResponseApi({
             model,
             input: toolOutputs,
-            tools: toolDefinitions,
+            tools: toolsEnabled ? toolDefinitions : undefined,
             previousResponseId: response.id,
             requestOptions: controller ? { signal: controller.signal } : undefined,
           });
@@ -1745,7 +1891,7 @@ async function startInteractive() {
       }
 
       const reply = (response?.output_text || '').trim();
-      if (!options.quiet && reply) console.log(reply);
+      if (!options.quiet && reply) console.log(formatAssistantOutputForConsole(reply, fallbackReasoningNotes, !reasoningPrintedEarly));
       chatHistory.push({ role: 'assistant', content: reply });
       await saveSession();
       if (options.out) fs.writeFileSync(options.out, reply);
@@ -1757,22 +1903,22 @@ async function startInteractive() {
       try {
         completion = await requestChatCompletion({
           model,
-          messages: toChatMessages(),
-          tools: toolDefinitions,
+          messages: buildMessages(),
+          tools: toolsEnabled ? toolDefinitions : undefined,
           stream: false,
           requestOptions: controller ? { signal: controller.signal } : undefined,
         });
       } catch (err) {
-        if (shouldFallbackToCompletions(err)) {
+        if (!isLmStudioModel(model) && shouldFallbackToCompletions(err)) {
           rememberEndpointForModel(model, 'completions', 'chat endpoint rejected this model');
           const fallback = await requestTextCompletion({
             model,
-            messages: toChatMessages(),
+            messages: buildMessages(),
             stream: false,
             requestOptions: controller ? { signal: controller.signal } : undefined,
           });
           const reply = (fallback.choices?.[0]?.text || '').trim();
-          if (!options.quiet && reply) console.log(reply);
+          if (!options.quiet && reply) console.log(formatAssistantOutputForConsole(reply, fallbackReasoningNotes, !reasoningPrintedEarly));
           chatHistory.push({ role: 'assistant', content: reply });
           await saveSession();
           if (options.out) fs.writeFileSync(options.out, reply);
@@ -1792,9 +1938,9 @@ async function startInteractive() {
             console.log(`[Model requested tool] ${tc.function?.name} ${tc.function?.arguments || ''}`);
           }
         }
+        // Record a single assistant tool-call message to match Chat Completions history format.
+        chatHistory.push({ role: 'assistant', content: msg.content ?? null, tool_calls: toolCalls });
         for (const tc of toolCalls) {
-          // Record assistant tool call message
-          chatHistory.push({ role: 'assistant', content: msg.content || null, tool_calls: [tc] });
           logLine(`TOOL_REQUEST name=${tc.function?.name} args=${tc.function?.arguments || ''}`);
           let args = {};
           try { args = JSON.parse(tc.function?.arguments || '{}'); } catch(_) { args = {}; }
@@ -1806,7 +1952,7 @@ async function startInteractive() {
 
       // Final assistant message (no tool calls)
       const reply = (msg.content || '').trim();
-      if (!options.quiet && reply) console.log(reply);
+      if (!options.quiet && reply) console.log(formatAssistantOutputForConsole(reply, fallbackReasoningNotes, !reasoningPrintedEarly));
       chatHistory.push({ role: 'assistant', content: reply });
       await saveSession();
       if (options.out) fs.writeFileSync(options.out, reply);
@@ -1863,7 +2009,7 @@ async function startInteractive() {
       console.log('  /perms [list|clear]  View or clear cached file permissions');
       console.log('  /log [on|off|set <file>]  Log tool calls and args to file');
       console.log('  /debug [on|off]      Print tool calls and command outputs');
-      console.log('  /model [set <id>|temp <n>|maxtokens <n>|reasoning <true|false>|showreasoning <true|false>|systemmsg <text>|systemclear]');
+      console.log('  /model [set <id>|temp <n>|maxtokens <n>|reasoning <on|off>|showreasoning <on|off>|tools <on|off>|systemmsg <text>|systemclear]');
       console.log('  /retry               Retry the last assistant response');
       console.log('  /edit                Edit last user message and resend');
       console.log('  /reset               Clear chat history and tool state');
@@ -2048,7 +2194,7 @@ async function startInteractive() {
         const sys = chatHistory.find(m => m.role === 'system');
         const endpointKind = getEndpointForModel(options.model);
         const endpointLabel = endpointKind === 'chat' ? '/v1/chat/completions' : (endpointKind === 'completions' ? '/v1/completions' : '/v1/responses');
-        console.log(`[Model=${options.model}] [endpoint=${endpointLabel}] [temp=${typeof options.temperature === 'number' ? options.temperature : 'default'}] [maxTokens=${typeof options.maxTokens === 'number' ? options.maxTokens : 'default'}] [fallbackReasoning=${getFallbackReasoningStateLabel()}] [showReasoning=${options.showReasoning ? 'on' : 'off'}]`);
+        console.log(`[Model=${options.model}] [endpoint=${endpointLabel}] [temp=${typeof options.temperature === 'number' ? options.temperature : 'default'}] [maxTokens=${typeof options.maxTokens === 'number' ? options.maxTokens : 'default'}] [fallbackReasoning=${getFallbackReasoningStateLabel()}] [showReasoning=${options.showReasoning ? 'on' : 'off'}] [tools=${options.tools ? 'on' : 'off'}]`);
         console.log(`System: ${sys ? (sys.content || '').slice(0, 120) + ((sys.content || '').length > 120 ? '…' : '') : '(none)'}`);
       } else if (sub === 'set') {
         const id = parts[2];
@@ -2070,11 +2216,11 @@ async function startInteractive() {
       } else if (sub === 'reasoning') {
         let parsed;
         try {
-          parsed = parseTrueFalse(parts[2]);
+          parsed = parseOnOff(parts[2]);
         } catch (_) {
           parsed = null;
         }
-        if (parsed === null) console.log('Usage: /model reasoning <true|false>');
+        if (parsed === null) console.log('Usage: /model reasoning <on|off>');
         else {
           options.reasoning = parsed;
           console.log(`[Fallback reasoning -> ${getFallbackReasoningStateLabel()}]`);
@@ -2082,14 +2228,26 @@ async function startInteractive() {
       } else if (sub === 'showreasoning') {
         let parsed;
         try {
-          parsed = parseTrueFalse(parts[2]);
+          parsed = parseOnOff(parts[2]);
         } catch (_) {
           parsed = null;
         }
-        if (parsed === null) console.log('Usage: /model showreasoning <true|false>');
+        if (parsed === null) console.log('Usage: /model showreasoning <on|off>');
         else {
           options.showReasoning = parsed;
           console.log(`[Show reasoning -> ${options.showReasoning ? 'on' : 'off'}]`);
+        }
+      } else if (sub === 'tools') {
+        let parsed;
+        try {
+          parsed = parseOnOff(parts[2]);
+        } catch (_) {
+          parsed = null;
+        }
+        if (parsed === null) console.log('Usage: /model tools <on|off>');
+        else {
+          options.tools = parsed;
+          console.log(`[Tools -> ${options.tools ? 'on' : 'off'}]`);
         }
       } else if (sub === 'systemmsg') {
         const text = raw.replace(/^\/model\s+systemmsg\s*/, '');
@@ -2103,7 +2261,7 @@ async function startInteractive() {
         await saveSession();
         console.log('[System message cleared]');
       } else {
-        console.log('Usage: /model [set <id>|temp <n>|maxtokens <n>|reasoning <true|false>|showreasoning <true|false>|systemmsg <text>|systemclear]');
+        console.log('Usage: /model [set <id>|temp <n>|maxtokens <n>|reasoning <on|off>|showreasoning <on|off>|tools <on|off>|systemmsg <text>|systemclear]');
       }
       continue;
     }
