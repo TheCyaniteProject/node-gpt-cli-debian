@@ -84,6 +84,8 @@ let todoList = [];
 let debugEnabled = false;
 let logging = { enabled: false, file: path.join(process.cwd(), 'gpt-tools.log') };
 let diffPreview = { enabled: true, thresholdLines: 0, maxLines: 400 };
+const modelEndpointOverrides = new Map();
+const endpointSwitchNotified = new Set();
 
 // Resolve project directory from current file location
 const __filename = fileURLToPath(import.meta.url);
@@ -223,6 +225,96 @@ function toChatMessages() {
   });
 }
 
+function inferEndpointFromModel(model) {
+  const m = String(model || '').toLowerCase();
+  if (!m) return 'chat';
+  if (m.includes('codex')) return 'responses';
+  if (m.includes('instruct')) return 'completions';
+  if (m.startsWith('text-') || m.startsWith('davinci') || m.startsWith('babbage') || m.startsWith('ada') || m.startsWith('curie')) return 'completions';
+  return 'chat';
+}
+
+function getEndpointForModel(model) {
+  return modelEndpointOverrides.get(model) || inferEndpointFromModel(model);
+}
+
+function rememberEndpointForModel(model, endpoint, reason) {
+  modelEndpointOverrides.set(model, endpoint);
+  const key = `${model}|${endpoint}`;
+  if (!endpointSwitchNotified.has(key)) {
+    endpointSwitchNotified.add(key);
+    if (!options.quiet) {
+      const endpointPath = endpoint === 'chat' ? 'chat/completions' : (endpoint === 'completions' ? 'completions' : 'responses');
+      console.error(`[Auto-detected endpoint] model=${model} -> /v1/${endpointPath} (${reason})`);
+    }
+  }
+}
+
+function shouldFallbackToCompletions(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  return err?.status === 404 && msg.includes('not a chat model') && msg.includes('v1/chat/completions');
+}
+
+function shouldFallbackToChat(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  return err?.status === 404 && msg.includes('v1/completions') && msg.includes('not supported');
+}
+
+function shouldFallbackToResponses(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  const genericServerFailure = err?.status === 500 && msg.includes('server had an error while processing your request');
+  const unsupportedCompletions = err?.status === 404 && msg.includes('v1/completions') && msg.includes('not supported');
+  return genericServerFailure || unsupportedCompletions;
+}
+
+function buildCompletionPrompt(messages) {
+  const lines = [];
+  for (const m of messages) {
+    if (typeof m?.content !== 'string' || !m.content.trim()) continue;
+    let role = 'User';
+    if (m.role === 'system') role = 'System';
+    else if (m.role === 'assistant') role = 'Assistant';
+    else if (m.role === 'tool') role = 'Tool';
+    lines.push(`${role}: ${m.content}`);
+  }
+  return `${lines.join('\n\n')}\n\nAssistant:`;
+}
+
+function requestSamplingOptions() {
+  return {
+    temperature: typeof options.temperature === 'number' && !Number.isNaN(options.temperature) ? options.temperature : undefined,
+    max_tokens: typeof options.maxTokens === 'number' && !Number.isNaN(options.maxTokens) ? options.maxTokens : undefined,
+  };
+}
+
+async function requestChatCompletion({ model, messages, stream = false, tools, requestOptions }) {
+  return await client.chat.completions.create({
+    model,
+    messages,
+    tools,
+    ...requestSamplingOptions(),
+    ...(stream ? { stream: true } : {}),
+  }, requestOptions);
+}
+
+async function requestTextCompletion({ model, messages, stream = false, requestOptions }) {
+  return await client.completions.create({
+    model,
+    prompt: buildCompletionPrompt(messages),
+    ...requestSamplingOptions(),
+    ...(stream ? { stream: true } : {}),
+  }, requestOptions);
+}
+
+async function requestResponseApi({ model, messages, requestOptions }) {
+  return await client.responses.create({
+    model,
+    input: buildCompletionPrompt(messages),
+    temperature: typeof options.temperature === 'number' && !Number.isNaN(options.temperature) ? options.temperature : undefined,
+    max_output_tokens: typeof options.maxTokens === 'number' && !Number.isNaN(options.maxTokens) ? options.maxTokens : undefined,
+  }, requestOptions);
+}
+
 async function chatOnce(userInput) {
   if (options.role && !chatHistory.some(m => m.role === 'system')) {
     chatHistory.push({ role: 'system', content: options.role });
@@ -233,23 +325,73 @@ async function chatOnce(userInput) {
 
   try {
     const messages = toChatMessages();
+    const model = options.model;
+    let endpoint = getEndpointForModel(model);
 
     const streamingEnabled = options.stream && !options.dev; // disable streaming when dev mode to allow clean output
     if (streamingEnabled) {
       // Stream tokens as they arrive
       const spinner = createSpinner().start();
-      const stream = await client.chat.completions.create({
-        model: options.model,
-        messages,
-        temperature: typeof options.temperature === 'number' && !Number.isNaN(options.temperature) ? options.temperature : undefined,
-        max_tokens: typeof options.maxTokens === 'number' && !Number.isNaN(options.maxTokens) ? options.maxTokens : undefined,
-        stream: true,
-      });
+      let stream;
+      let response;
+      try {
+        if (endpoint === 'chat') {
+          stream = await requestChatCompletion({ model, messages, stream: true });
+        } else if (endpoint === 'completions') {
+          stream = await requestTextCompletion({ model, messages, stream: true });
+        } else {
+          // Responses API path currently uses non-streaming output in this CLI.
+          response = await requestResponseApi({ model, messages });
+        }
+      } catch (err) {
+        if (endpoint === 'chat' && shouldFallbackToCompletions(err)) {
+          rememberEndpointForModel(model, 'completions', 'chat endpoint rejected this model');
+          endpoint = 'completions';
+          try {
+            stream = await requestTextCompletion({ model, messages, stream: true });
+          } catch (e2) {
+            if (shouldFallbackToResponses(e2)) {
+              rememberEndpointForModel(model, 'responses', 'completions endpoint failed; using responses API');
+              endpoint = 'responses';
+              response = await requestResponseApi({ model, messages });
+            } else {
+              throw e2;
+            }
+          }
+        } else if (endpoint === 'completions' && shouldFallbackToChat(err)) {
+          rememberEndpointForModel(model, 'chat', 'completions endpoint rejected this model');
+          endpoint = 'chat';
+          stream = await requestChatCompletion({ model, messages, stream: true });
+        } else if (endpoint === 'completions' && shouldFallbackToResponses(err)) {
+          rememberEndpointForModel(model, 'responses', 'completions endpoint failed; using responses API');
+          endpoint = 'responses';
+          response = await requestResponseApi({ model, messages });
+        } else {
+          throw err;
+        }
+      }
+
+      if (endpoint === 'responses') {
+        spinner.stop();
+        let reply = (response?.output_text || '').trim();
+        if (options.dev) {
+          reply = reply
+            .replace(/^```[a-zA-Z0-9_-]*\s*\n?/, '')
+            .replace(/\n?```$/, '');
+        }
+        if (!options.quiet) console.log(reply);
+        chatHistory.push({ role: 'assistant', content: reply });
+        await saveSession();
+        if (options.out) fs.writeFileSync(options.out, reply);
+        return;
+      }
 
       let reply = '';
       let gotFirst = false;
       for await (const part of stream) {
-        const delta = part.choices?.[0]?.delta?.content || '';
+        const delta = endpoint === 'chat'
+          ? (part.choices?.[0]?.delta?.content || '')
+          : (part.choices?.[0]?.text || '');
         if (!gotFirst && delta) {
           // Ensure spinner is cleared before first token prints
           spinner.stop();
@@ -270,14 +412,47 @@ async function chatOnce(userInput) {
     } else {
       // Non-streaming path
       const spinner = createSpinner().start();
-      const completion = await client.chat.completions.create({
-        model: options.model,
-        messages,
-        temperature: typeof options.temperature === 'number' && !Number.isNaN(options.temperature) ? options.temperature : undefined,
-        max_tokens: typeof options.maxTokens === 'number' && !Number.isNaN(options.maxTokens) ? options.maxTokens : undefined,
-      });
+      let completion;
+      let response;
+      try {
+        if (endpoint === 'chat') {
+          completion = await requestChatCompletion({ model, messages, stream: false });
+        } else if (endpoint === 'completions') {
+          completion = await requestTextCompletion({ model, messages, stream: false });
+        } else {
+          response = await requestResponseApi({ model, messages });
+        }
+      } catch (err) {
+        if (endpoint === 'chat' && shouldFallbackToCompletions(err)) {
+          rememberEndpointForModel(model, 'completions', 'chat endpoint rejected this model');
+          endpoint = 'completions';
+          try {
+            completion = await requestTextCompletion({ model, messages, stream: false });
+          } catch (e2) {
+            if (shouldFallbackToResponses(e2)) {
+              rememberEndpointForModel(model, 'responses', 'completions endpoint failed; using responses API');
+              endpoint = 'responses';
+              response = await requestResponseApi({ model, messages });
+            } else {
+              throw e2;
+            }
+          }
+        } else if (endpoint === 'completions' && shouldFallbackToChat(err)) {
+          rememberEndpointForModel(model, 'chat', 'completions endpoint rejected this model');
+          endpoint = 'chat';
+          completion = await requestChatCompletion({ model, messages, stream: false });
+        } else if (endpoint === 'completions' && shouldFallbackToResponses(err)) {
+          rememberEndpointForModel(model, 'responses', 'completions endpoint failed; using responses API');
+          endpoint = 'responses';
+          response = await requestResponseApi({ model, messages });
+        } else {
+          throw err;
+        }
+      }
       spinner.stop();
-      let reply = (completion.choices?.[0]?.message?.content || '').trim();
+      let reply = endpoint === 'chat'
+        ? (completion.choices?.[0]?.message?.content || '').trim()
+        : (endpoint === 'completions' ? (completion.choices?.[0]?.text || '').trim() : (response?.output_text || '').trim());
 
       // If dev mode, strip code fences for script-friendly output
       if (options.dev) {
@@ -894,17 +1069,80 @@ async function startInteractive() {
   async function runModelWithTools() {
     // Note: caller may attach an AbortController through arguments via binding/closure
     const controller = runModelWithTools._controller;
+    const model = options.model;
+    let endpoint = getEndpointForModel(model);
+    if (endpoint === 'completions' || endpoint === 'responses') {
+      if (!options.quiet) {
+        const endpointLabel = endpoint === 'completions' ? '/v1/completions' : '/v1/responses';
+        console.log(`[Info] This model uses ${endpointLabel}; tool-calling is unavailable in interactive mode for this model.`);
+      }
+      const spinner = createSpinner().start();
+      let completion;
+      let response;
+      try {
+        if (endpoint === 'completions') {
+          completion = await requestTextCompletion({
+            model,
+            messages: toChatMessages(),
+            stream: false,
+            requestOptions: controller ? { signal: controller.signal } : undefined,
+          });
+        } else {
+          response = await requestResponseApi({
+            model,
+            messages: toChatMessages(),
+            requestOptions: controller ? { signal: controller.signal } : undefined,
+          });
+        }
+      } catch (err) {
+        if (endpoint === 'completions' && shouldFallbackToResponses(err)) {
+          rememberEndpointForModel(model, 'responses', 'completions endpoint failed; using responses API');
+          response = await requestResponseApi({
+            model,
+            messages: toChatMessages(),
+            requestOptions: controller ? { signal: controller.signal } : undefined,
+          });
+        } else {
+          throw err;
+        }
+      } finally {
+        spinner.stop();
+      }
+      const reply = response ? (response.output_text || '').trim() : (completion.choices?.[0]?.text || '').trim();
+      if (!options.quiet && reply) console.log(reply);
+      chatHistory.push({ role: 'assistant', content: reply });
+      await saveSession();
+      if (options.out) fs.writeFileSync(options.out, reply);
+      return;
+    }
     for (let step = 0; step < 20; step++) {
       const spinner = createSpinner().start();
       let completion;
       try {
-        completion = await client.chat.completions.create({
-          model: options.model,
+        completion = await requestChatCompletion({
+          model,
           messages: toChatMessages(),
           tools: toolDefinitions,
-          temperature: typeof options.temperature === 'number' && !Number.isNaN(options.temperature) ? options.temperature : undefined,
-          max_tokens: typeof options.maxTokens === 'number' && !Number.isNaN(options.maxTokens) ? options.maxTokens : undefined,
-        }, controller ? { signal: controller.signal } : undefined);
+          stream: false,
+          requestOptions: controller ? { signal: controller.signal } : undefined,
+        });
+      } catch (err) {
+        if (shouldFallbackToCompletions(err)) {
+          rememberEndpointForModel(model, 'completions', 'chat endpoint rejected this model');
+          const fallback = await requestTextCompletion({
+            model,
+            messages: toChatMessages(),
+            stream: false,
+            requestOptions: controller ? { signal: controller.signal } : undefined,
+          });
+          const reply = (fallback.choices?.[0]?.text || '').trim();
+          if (!options.quiet && reply) console.log(reply);
+          chatHistory.push({ role: 'assistant', content: reply });
+          await saveSession();
+          if (options.out) fs.writeFileSync(options.out, reply);
+          return;
+        }
+        throw err;
       } finally {
         spinner.stop();
       }
@@ -1169,12 +1407,19 @@ async function startInteractive() {
       const sub = parts[1];
       if (!sub) {
         const sys = chatHistory.find(m => m.role === 'system');
-        console.log(`[Model=${options.model}] [temp=${typeof options.temperature === 'number' ? options.temperature : 'default'}] [maxTokens=${typeof options.maxTokens === 'number' ? options.maxTokens : 'default'}]`);
+        const endpointKind = getEndpointForModel(options.model);
+        const endpointLabel = endpointKind === 'chat' ? '/v1/chat/completions' : (endpointKind === 'completions' ? '/v1/completions' : '/v1/responses');
+        console.log(`[Model=${options.model}] [endpoint=${endpointLabel}] [temp=${typeof options.temperature === 'number' ? options.temperature : 'default'}] [maxTokens=${typeof options.maxTokens === 'number' ? options.maxTokens : 'default'}]`);
         console.log(`System: ${sys ? (sys.content || '').slice(0, 120) + ((sys.content || '').length > 120 ? '…' : '') : '(none)'}`);
       } else if (sub === 'set') {
         const id = parts[2];
         if (!id) console.log('Usage: /model set <id>');
-        else { options.model = id; console.log(`[Model set -> ${id}]`); }
+        else {
+          options.model = id;
+          const endpointKind = getEndpointForModel(options.model);
+          const endpointLabel = endpointKind === 'chat' ? '/v1/chat/completions' : (endpointKind === 'completions' ? '/v1/completions' : '/v1/responses');
+          console.log(`[Model set -> ${id}] [endpoint=${endpointLabel}]`);
+        }
       } else if (sub === 'temp') {
         const v = parseFloat(parts[2]);
         if (Number.isNaN(v)) console.log('Usage: /model temp <number>');

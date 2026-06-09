@@ -224,7 +224,7 @@ gpt -I -s demo
 
 ## How it works
 
-The CLI wraps the OpenAI SDK (see [package.json](package.json)) and calls the Chat Completions API, building `messages` from your inputs and any prior session history. See the main logic in [gpt.js](gpt.js).
+The CLI wraps the OpenAI SDK (see [package.json](package.json)) and auto-detects whether a model should use Chat Completions (`/v1/chat/completions`), legacy Completions (`/v1/completions`), or Responses (`/v1/responses`). It builds chat `messages` from your inputs and session history, and converts that history into a text prompt for non-chat endpoints when needed. See the main logic in [gpt.js](gpt.js).
 
 Entry points:
 - POSIX shell shim: [cli/gpt](cli/gpt)
