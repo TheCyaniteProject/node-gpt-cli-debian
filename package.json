@@ -1,15 +1,24 @@
 {
-  "name": "chatgpt",
+  "name": "gpt-provider-cli",
   "version": "1.0.0",
   "main": "gpt.js",
+  "bin": {
+    "gpt": "gpt.js"
+  },
   "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node gpt.js",
+    "test": "node --test",
+    "check": "node --check gpt.js && node --test"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "description": "",
+  "description": "Provider-aware OpenAI and LM Studio command-line client",
+  "engines": {
+    "node": ">=20"
+  },
+  "files": ["gpt.js", "src", "cli", "installer", "README.md", "USAGE.md", "PLAN.md", "PROJECT_AUDIT.md", "MIGRATION.md"],
   "dependencies": {
     "commander": "^14.0.0",
     "openai": "^5.6.0"

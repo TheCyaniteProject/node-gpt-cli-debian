@@ -1,82 +1,269 @@
 #! /usr/bin/env node
-import { Command } from "commander";
-import { OpenAI } from "openai";
+import { Command, InvalidArgumentError } from "commander";
 import fs from "fs";
 import readline from "readline";
 import path from "path";
-import os from "os";
 import { fileURLToPath } from "url";
 import { spawn } from "child_process";
+import { getUserConfigPath, loadConfig, writeUserConfig } from "./src/config/config.js";
+import { resolveModel } from "./src/models/resolve-model.js";
+import { getModelCapabilities } from "./src/models/capabilities.js";
+import { selectProtocol } from "./src/protocols/select-protocol.js";
+import { createClientFactory } from "./src/providers/client-factory.js";
+import { createConversationEngine } from "./src/conversation/engine.js";
+import { selectHistory } from "./src/conversation/history.js";
+import { readSession, writeSession } from "./src/sessions/session-store.js";
+import { listProviderModels, testProviderConnection } from "./src/providers/discovery.js";
+import { ToolRegistry } from "./src/tools/registry.js";
+import { evaluatePermission } from "./src/tools/policy.js";
+import { createOutputWriter, resolveOutputMode } from "./src/cli/output.js";
+import { exitCodeForError } from "./src/cli/exit-codes.js";
+import { validateNetworkUrl } from "./src/tools/network-policy.js";
+import { askQuestion } from "./src/repl/ask.js";
 
 const program = new Command();
-const openAiClient = new OpenAI();
-let lmStudioClient;
+const appConfig = loadConfig();
+const getProviderClient = createClientFactory({ config: appConfig });
+const conversationEngine = createConversationEngine({ config: appConfig, getClient: getProviderClient });
+let managementCommandHandled = false;
+let resumedSessionName;
+let defaultCommandPrompt;
 
-function getLmStudioBaseUrl() {
-  return process.env.LM_STUDIO_BASE_URL || 'http://127.0.0.1:1234/v1';
+program.command('chat', { isDefault: true })
+  .description('Start an interactive chat or send a one-shot prompt')
+  .argument('[prompt...]', 'Prompt text')
+  .action((words) => { defaultCommandPrompt = words || []; });
+
+function getConfigValue(key) {
+  return String(key).split('.').reduce((value, segment) => value?.[segment], appConfig);
 }
 
-function getLmStudioClient() {
-  if (!lmStudioClient) {
-    lmStudioClient = new OpenAI({
-      baseURL: getLmStudioBaseUrl(),
-      apiKey: process.env.LM_STUDIO_API_KEY || process.env.OPENAI_API_KEY || 'lm-studio',
-    });
+function assignConfigValue(config, key, rawValue) {
+  const segments = String(key).split('.');
+  let owner = config;
+  for (const segment of segments.slice(0, -1)) {
+    owner[segment] = owner[segment] && typeof owner[segment] === 'object' ? owner[segment] : {};
+    owner = owner[segment];
   }
-  return lmStudioClient;
+  let value = rawValue;
+  if (rawValue === 'true') value = true;
+  else if (rawValue === 'false') value = false;
+  else if (/^-?\d+$/.test(rawValue)) value = Number(rawValue);
+  owner[segments.at(-1)] = value;
 }
+
+program.command('doctor').description('Check local runtime and configuration health').action(() => {
+  managementCommandHandled = true;
+  const checks = [
+    ['node', Number(process.versions.node.split('.')[0]) >= 20, process.versions.node],
+    ['config', true, getUserConfigPath()],
+    ['workspace', fs.existsSync(process.cwd()), process.cwd()],
+    ['openai credentials', Boolean(process.env.OPENAI_API_KEY), process.env.OPENAI_API_KEY ? 'present' : 'not set'],
+    ['lmstudio', true, appConfig.providers.lmstudio.baseUrl],
+  ];
+  for (const [name, ok, detail] of checks) console.log((ok ? 'ok' : 'warn') + '\t' + name + '\t' + detail);
+  if (!checks[0][1]) process.exitCode = 2;
+});
+
+const inspectRequestCommand = program.command('inspect-request').description('Show a redacted request plan without sending it')
+  .option('-m, --model <id>', 'Model or alias', appConfig.defaultModel)
+  .option('--protocol <protocol>', 'Protocol override', parseProtocol, appConfig.protocol)
+  .action(() => {
+    managementCommandHandled = true;
+    const commandOptions = { ...inspectRequestCommand.opts(), ...program.opts() };
+    const target = resolveModel(commandOptions.model, { defaultProvider: appConfig.defaultProvider, aliases: appConfig.models });
+    const capabilities = getModelCapabilities(target);
+    const selection = selectProtocol(capabilities, commandOptions.protocol);
+    console.log(JSON.stringify({
+      provider: target.provider, model: target.model, qualifiedModel: target.qualifiedModel,
+      protocol: selection.protocol, protocolReason: selection.reason,
+      baseUrlHost: target.provider === 'lmstudio' ? new URL(appConfig.providers.lmstudio.baseUrl).host : 'api.openai.com',
+      history: appConfig.history, tools: appConfig.tools,
+    }, null, 2));
+  });
+
+const configCommand = program.command('config').description('Inspect user configuration');
+configCommand.command('path').action(() => { managementCommandHandled = true; console.log(getUserConfigPath()); });
+configCommand.command('get <key>').action((key) => {
+  managementCommandHandled = true;
+  const value = getConfigValue(key);
+  if (value === undefined) { console.error('Unknown configuration key: ' + key); process.exitCode = 2; return; }
+  console.log(typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value));
+});
+configCommand.command('set <key> <value>').action((key, value) => {
+  managementCommandHandled = true;
+  const next = structuredClone(appConfig);
+  assignConfigValue(next, key, value);
+  writeUserConfig(next);
+  console.log(key + ' updated');
+});
+configCommand.command('sources').action(() => {
+  managementCommandHandled = true;
+  const sources = [
+    { precedence: 1, source: 'cli', active: process.argv.some((arg) => /^--(model|protocol|deliberate|tools|temperature|max-tokens|session|no-stream)$/.test(arg)) },
+    { precedence: 2, source: 'environment', active: ['GPT_DEFAULT_PROVIDER', 'GPT_DEFAULT_MODEL', 'GPT_PROTOCOL', 'LM_STUDIO_BASE_URL'].some((key) => process.env[key] !== undefined) },
+    { precedence: 3, source: 'project', path: path.join(process.cwd(), '.gpt', 'config.json'), active: fs.existsSync(path.join(process.cwd(), '.gpt', 'config.json')) },
+    { precedence: 4, source: 'user', path: getUserConfigPath(), active: fs.existsSync(getUserConfigPath()) },
+    { precedence: 5, source: 'defaults', active: true },
+  ];
+  console.log(JSON.stringify(sources, null, 2));
+});
+
+const providersCommand = program.command('providers').description('Inspect configured providers');
+providersCommand.command('list').action(() => {
+  managementCommandHandled = true;
+  console.log('openai\t' + (appConfig.defaultProvider === 'openai' ? 'default' : 'configured') + '\tapi.openai.com');
+  console.log('lmstudio\t' + (appConfig.defaultProvider === 'lmstudio' ? 'default' : 'configured') + '\t' + appConfig.providers.lmstudio.baseUrl);
+});
+providersCommand.command('test <provider>').action(async (providerName) => {
+  managementCommandHandled = true;
+  const target = resolveModel(String(providerName).toLowerCase() + ':diagnostic', { defaultProvider: appConfig.defaultProvider });
+  const provider = target.provider;
+  const result = await testProviderConnection({
+    provider,
+    client: getProviderClient(provider),
+    baseUrl: provider === 'lmstudio' ? appConfig.providers.lmstudio.baseUrl : 'https://api.openai.com/v1',
+    credentialPresent: provider === 'lmstudio' ? Boolean(process.env.LM_STUDIO_API_KEY) : Boolean(process.env.OPENAI_API_KEY),
+  });
+  console.log(JSON.stringify(result, null, 2));
+  if (!result.ok) process.exitCode = 1;
+});
+
+const modelsCommand = program.command('models').description('Inspect configured models');
+modelsCommand.command('info <model>').action((model) => {
+  managementCommandHandled = true;
+  const target = resolveModel(model, { defaultProvider: appConfig.defaultProvider, aliases: appConfig.models });
+  console.log(JSON.stringify({ ...target, capabilities: getModelCapabilities(target) }, null, 2));
+});
+const modelsListCommand = modelsCommand.command('list').option('--provider <provider>', 'Provider to query', appConfig.defaultProvider);
+modelsListCommand.action(async () => {
+  managementCommandHandled = true;
+  const providerName = modelsListCommand.opts().provider;
+  const target = resolveModel(String(providerName).toLowerCase() + ':discovery', { defaultProvider: appConfig.defaultProvider });
+  const models = await listProviderModels({ provider: target.provider, client: getProviderClient(target.provider) });
+  for (const model of models) console.log(model.id);
+});
+
+const sessionsCommand = program.command('sessions').description('Inspect stored sessions');
+sessionsCommand.command('list').action(() => {
+  managementCommandHandled = true;
+  const sessions = fs.readdirSync(process.cwd()).filter((name) => name.toLowerCase().endsWith('.gptp')).sort();
+  console.log(sessions.length ? sessions.join('\n') : 'No sessions found.');
+});
+sessionsCommand.command('show <name>').action((name) => {
+  managementCommandHandled = true;
+  try {
+    const filePath = path.resolve(ensureGptpExt(name));
+    console.log(JSON.stringify(readSession(filePath), null, 2));
+  } catch (error) {
+    console.error('Session error: ' + (error?.message || error));
+    process.exitCode = 2;
+  }
+});
+sessionsCommand.command('export <name> <file>').action((name, outputFile) => {
+  managementCommandHandled = true;
+  try {
+    const session = readSession(path.resolve(ensureGptpExt(name)));
+    fs.writeFileSync(path.resolve(outputFile), JSON.stringify(session, null, 2) + '\n', { mode: 0o600 });
+    console.log('Session exported to ' + path.resolve(outputFile));
+  } catch (error) {
+    console.error('Session export failed: ' + (error?.message || error));
+    process.exitCode = 2;
+  }
+});
+sessionsCommand.command('delete <name>').option('--force', 'Confirm deletion').action((name, commandOptions) => {
+  managementCommandHandled = true;
+  if (!commandOptions.force) {
+    console.error('Refusing to delete without --force.');
+    process.exitCode = 2;
+    return;
+  }
+  const filePath = path.resolve(ensureGptpExt(name));
+  if (!fs.existsSync(filePath)) {
+    console.error('Session does not exist: ' + filePath);
+    process.exitCode = 2;
+    return;
+  }
+  fs.unlinkSync(filePath);
+  console.log('Session deleted: ' + ensureGptpExt(name));
+});
+sessionsCommand.command('rename <name> <newName>').action((name, newName) => {
+  managementCommandHandled = true;
+  const source = path.resolve(ensureGptpExt(name));
+  const destination = path.resolve(ensureGptpExt(newName));
+  if (!fs.existsSync(source)) {
+    console.error('Session does not exist: ' + source);
+    process.exitCode = 2;
+    return;
+  }
+  if (fs.existsSync(destination)) {
+    console.error('Destination session already exists: ' + destination);
+    process.exitCode = 2;
+    return;
+  }
+  fs.renameSync(source, destination);
+  console.log('Session renamed to ' + ensureGptpExt(newName));
+});
+sessionsCommand.command('resume <name>').action((name) => {
+  resumedSessionName = name;
+});
+sessionsCommand.command('fork <name> <newName>').action((name, newName) => {
+  managementCommandHandled = true;
+  const source = path.resolve(ensureGptpExt(name));
+  const destination = path.resolve(ensureGptpExt(newName));
+  if (fs.existsSync(destination)) {
+    console.error('Destination session already exists: ' + destination);
+    process.exitCode = 2;
+    return;
+  }
+  try {
+    const session = readSession(source);
+    writeSession(destination, {
+      ...session,
+      metadata: {
+        ...(session.metadata || {}),
+        forkedFrom: path.basename(source),
+        forkedAt: new Date().toISOString(),
+      },
+    });
+    console.log('Session forked to ' + ensureGptpExt(newName));
+  } catch (error) {
+    console.error('Session fork failed: ' + (error?.message || error));
+    process.exitCode = 2;
+  }
+});
 
 function resolveModelTarget(modelId) {
-  const raw = String(modelId || '').trim();
-  if (/^lms:/i.test(raw)) {
-    const stripped = raw.replace(/^lms:/i, '').trim();
-    if (!stripped) {
-      throw new Error('LM Studio model prefix requires a model name, for example: lms:gemma-3');
-    }
-    return {
-      provider: 'lmstudio',
-      displayModel: raw,
-      model: stripped,
-      client: getLmStudioClient(),
-    };
-  }
-
-  return {
-    provider: 'openai',
-    displayModel: raw,
-    model: raw,
-    client: openAiClient,
-  };
+  const target = resolveModel(modelId, {
+    defaultProvider: appConfig.defaultProvider,
+    aliases: appConfig.models,
+  });
+  return { ...target, displayModel: target.qualifiedModel, client: getProviderClient(target.provider) };
 }
 
 function isLmStudioModel(modelId) {
-  return /^lms:/i.test(String(modelId || '').trim());
+  return resolveModel(modelId, {
+    defaultProvider: appConfig.defaultProvider,
+    aliases: appConfig.models,
+  }).provider === 'lmstudio';
 }
 
 // Configuration helpers for default model persistence
 function getConfigDir() {
-  const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
-  return path.join(base, "gpt-cli");
+  return path.dirname(getUserConfigPath());
 }
 
 function getConfigPath() {
-  return path.join(getConfigDir(), "config.json");
+  return getUserConfigPath();
 }
 
 function readConfig() {
-  try {
-    const p = getConfigPath();
-    if (fs.existsSync(p)) {
-      return JSON.parse(fs.readFileSync(p, "utf8"));
-    }
-  } catch (_) {}
-  return {};
+  return loadConfig();
 }
 
 function writeConfig(cfg) {
   try {
-    fs.mkdirSync(getConfigDir(), { recursive: true });
-    fs.writeFileSync(getConfigPath(), JSON.stringify(cfg, null, 2));
+    writeUserConfig(cfg, { filePath: getConfigPath() });
     return true;
   } catch (e) {
     console.error("Failed to write config:", e?.message || e);
@@ -85,13 +272,11 @@ function writeConfig(cfg) {
 }
 
 function getDefaultModel() {
-  const cfg = readConfig();
-  return cfg.defaultModel || "gpt-4.1-mini";
+  return appConfig.defaultModel;
 }
 
 function getDefaultFallbackReasoning() {
-  const cfg = readConfig();
-  return cfg.fallbackReasoning === true;
+  return appConfig.deliberate === true || appConfig.fallbackReasoning === true;
 }
 
 function parseTrueFalse(value) {
@@ -108,31 +293,45 @@ function parseOnOff(value) {
   throw new Error('Expected on or off.');
 }
 
-program
+function parseProtocol(value) {
+  const protocol = String(value || '').trim().toLowerCase();
+  if (['auto', 'responses', 'chat-completions', 'completions'].includes(protocol)) return protocol;
+  throw new InvalidArgumentError('Expected auto, responses, chat-completions, or completions.');
+}
+
+await program
   .name('gpt')
   .description('Simple ChatGPT CLI')
-  .argument('[prompt]', 'GPT prompt. If omitted, starts interactive mode.')
   .option('-i, --in <filepath>', 'Input file passed with prompt')
   .option('-o, --out <filepath>', 'Response output (will still print)')
   .option('-r, --role <message>', 'Add system message before the prompt')
   .option('-d, --dev', 'Append prompt with dev rules for output')
   .option('-m, --model <id>', 'The model to prompt', getDefaultModel())
+  .option('--protocol <protocol>', 'API protocol: auto, responses, chat-completions, or completions', parseProtocol, appConfig.protocol)
   .option('--set-default-model <id>', 'Set and save the default model, then exit')
-  .option('--reasoning <true/false>', 'Enable fallback reasoning layer for non-reasoning models', parseTrueFalse, getDefaultFallbackReasoning())
-  .option('--show-reasoning <true/false>', 'Ask model to include visible reasoning before the final answer', parseTrueFalse, false)
+  .option('--deliberate', 'Use an additional planning request before answering', getDefaultFallbackReasoning())
   .option('--tools <true/false>', 'Enable or disable tool-calling in interactive chat', parseTrueFalse, true)
-  .option('--set-default-reasoning <true/false>', 'Set and save default reasoning mode (true/false), then exit')
   .option('-t, --temperature <number>', 'Sampling temperature (0-2)', (v) => parseFloat(v))
   .option('--max-tokens <number>', 'Max output tokens', (v) => parseInt(v, 10))
   .option('-q, --quiet', 'Will not print response')
+  .option('--raw', 'Print answer text only')
+  .option('--json', 'Print one structured result object')
+  .option('--jsonl', 'Print normalized streaming events')
   .option('-s, --session <project>', 'Save/load chat history to project file')
   .option('-I, --interactive', 'Start interactive chat REPL')
   .option('--update', 'Run ./installer/update.sh and exit')
   .option('--no-stream', 'Disable streaming output')
-  .parse();
+  .parseAsync();
 
-const prompt = program.args[0];
+const prompt = defaultCommandPrompt?.join(' ');
 const options = program.opts();
+let outputMode;
+try {
+  outputMode = resolveOutputMode(options);
+} catch (error) {
+  console.error('Usage error: ' + error.message);
+  process.exit(2);
+}
 
 let fileData = "";
 if (options.in) {
@@ -184,53 +383,59 @@ function findCwdSessionFile() {
     const files = fs.readdirSync(process.cwd()).filter(f => f.toLowerCase().endsWith('.gptp'));
     if (files.length === 1) return files[0];
     if (files.length > 1) {
-      // pick most recently modified
-      const withTimes = files.map(f => ({ f, t: fs.statSync(path.join(process.cwd(), f)).mtimeMs }));
-      withTimes.sort((a, b) => b.t - a.t);
-      return withTimes[0].f;
+      console.error(`Multiple sessions found; none was selected. Use --session <name>.`);
     }
   } catch (_) {}
   return undefined;
 }
 
 let sessionFile = undefined;
-if (options.session) {
+if (resumedSessionName) {
+  sessionFile = ensureGptpExt(resumedSessionName);
+} else if (options.session) {
   sessionFile = ensureGptpExt(options.session);
 } else {
   const auto = findCwdSessionFile();
-  if (auto) sessionFile = auto;
+  if (auto) {
+    sessionFile = auto;
+    console.error(`Using session: ${sessionFile}`);
+  }
 }
 
 if (sessionFile && fs.existsSync(sessionFile)) {
   try {
-    const data = fs.readFileSync(sessionFile, 'utf8');
-    const parsed = JSON.parse(data);
-    if (Array.isArray(parsed)) {
-      // Legacy format: array = chatHistory only
-      chatHistory = parsed;
-    } else if (parsed && typeof parsed === 'object') {
-      chatHistory = Array.isArray(parsed.chatHistory) ? parsed.chatHistory : [];
-      todoList = Array.isArray(parsed.todoList) ? parsed.todoList : [];
-      if (parsed.diffPreview && typeof parsed.diffPreview === 'object') {
-        // Merge to preserve new defaults if older session lacks fields
+    const parsed = readSession(sessionFile);
+    chatHistory = parsed.messages;
+    todoList = parsed.todo;
+    if (parsed.settings?.diffPreview && typeof parsed.settings.diffPreview === 'object') {
+      const storedDiff = parsed.settings.diffPreview;
         diffPreview = {
-          enabled: typeof parsed.diffPreview.enabled === 'boolean' ? parsed.diffPreview.enabled : diffPreview.enabled,
-          thresholdLines: Number.isInteger(parsed.diffPreview.thresholdLines) ? parsed.diffPreview.thresholdLines : diffPreview.thresholdLines,
-          maxLines: Number.isInteger(parsed.diffPreview.maxLines) ? parsed.diffPreview.maxLines : diffPreview.maxLines,
+          enabled: typeof storedDiff.enabled === 'boolean' ? storedDiff.enabled : diffPreview.enabled,
+          thresholdLines: Number.isInteger(storedDiff.thresholdLines) ? storedDiff.thresholdLines : diffPreview.thresholdLines,
+          maxLines: Number.isInteger(storedDiff.maxLines) ? storedDiff.maxLines : diffPreview.maxLines,
         };
-      }
     }
   } catch (e) {
-    // If error reading session, start fresh
-    chatHistory = [];
-    todoList = [];
+    console.error(`Unable to load session: ${e?.message || e}`);
+    process.exitCode = 1;
+    sessionFile = undefined;
   }
 }
 
 async function saveSession() {
   if (sessionFile) {
-    const payload = { chatHistory, todoList, diffPreview };
-    fs.writeFileSync(sessionFile, JSON.stringify(payload, null, 2));
+    writeSession(sessionFile, {
+      version: 1,
+      messages: chatHistory,
+      todo: todoList,
+      settings: { diffPreview },
+      metadata: {
+        provider: resolveModel(options.model, { defaultProvider: appConfig.defaultProvider, aliases: appConfig.models }).provider,
+        model: options.model,
+        protocol: options.protocol,
+        updatedAt: new Date().toISOString(),
+      },
+    });
   }
 }
 
@@ -287,29 +492,16 @@ function isReasoningModel(model) {
 }
 
 function formatAssistantOutputForConsole(text, reasoningNotes = '', includeReasoning = true) {
-  const raw = String(text || '');
-  if (!raw) return raw;
-  if (!options.showReasoning) return raw;
-
-  const notes = String(reasoningNotes || '').trim() || '(not available)';
-  const cleanedAnswer = raw.replace(/^\s*Final Answer:\s*/i, '').trim();
-
-  if (!includeReasoning) {
-    return `Final Answer:\n${cleanedAnswer}`;
-  }
-
-  return `[Reasoning:\n${notes} ]\nFinal Answer:\n${cleanedAnswer}`;
+  return String(text || '');
 }
 
 function printReasoningAsSoonAsReady(reasoningNotes = '') {
   const notes = String(reasoningNotes || '').trim();
-  if (!options.showReasoning || options.quiet || !notes) return false;
-  console.log(`[Reasoning:\n${notes} ]`);
-  return true;
+  return false;
 }
 
 function getFallbackReasoningStateLabel() {
-  if (!options.reasoning) return 'off';
+  if (!options.deliberate) return 'off';
   return isReasoningModel(options.model) ? 'on (inactive for reasoning model)' : 'on';
 }
 
@@ -351,9 +543,8 @@ function extractHtmlTitle(html) {
 
 async function fetchUrlContent(url, { timeoutMs = 10000, maxChars = 12000, includeHtml = false } = {}) {
   const target = String(url || '').trim();
-  if (!/^https?:\/\//i.test(target)) {
-    return { ok: false, error: 'Only http(s) URLs are supported.', url: target };
-  }
+  try { await validateNetworkUrl(target); }
+  catch (error) { return { ok: false, error: error.message, url: target }; }
 
   const timeout = Math.min(Math.max(Number(timeoutMs) || 10000, 1000), 30000);
   const limit = Math.min(Math.max(Number(maxChars) || 12000, 500), 200000);
@@ -365,6 +556,7 @@ async function fetchUrlContent(url, { timeoutMs = 10000, maxChars = 12000, inclu
     const res = await fetch(target, { signal: controller.signal, headers, redirect: 'follow' });
     const contentType = String(res.headers.get('content-type') || '').toLowerCase();
     const finalUrl = res.url || target;
+    await validateNetworkUrl(finalUrl);
 
     if (!res.ok) {
       return {
@@ -579,18 +771,21 @@ function toChatMessages() {
     if (m.role === 'tool' && m.tool_call_id) {
       base.tool_call_id = m.tool_call_id;
     }
+    if (m.role === 'assistant' && m.toolCalls) base.toolCalls = m.toolCalls;
+    if (m.role === 'tool' && m.toolCallId) base.toolCallId = m.toolCallId;
     return base;
   });
 }
 
 function inferEndpointFromModel(model) {
-  if (isLmStudioModel(model)) return 'chat';
-  const m = String(model || '').toLowerCase();
-  if (!m) return 'chat';
-  if (m.includes('codex')) return 'responses';
-  if (m.includes('instruct')) return 'completions';
-  if (m.startsWith('text-') || m.startsWith('davinci') || m.startsWith('babbage') || m.startsWith('ada') || m.startsWith('curie')) return 'completions';
-  return 'chat';
+  const target = resolveModel(model, {
+    defaultProvider: appConfig.defaultProvider,
+    aliases: appConfig.models,
+  });
+  const capabilities = getModelCapabilities(target);
+  const selection = selectProtocol(capabilities, options.protocol);
+  if (selection.protocol === 'chat-completions') return 'chat';
+  return selection.protocol;
 }
 
 function getEndpointForModel(model) {
@@ -687,7 +882,9 @@ async function requestResponseApi({ model, messages, input, tools, previousRespo
 
   const payload = {
     model: target.model,
-    input: input !== undefined ? input : buildCompletionPrompt(messages),
+    input: input !== undefined ? input : messages
+      .filter((message) => ['system', 'developer', 'user', 'assistant'].includes(message?.role))
+      .map((message) => ({ role: message.role, content: String(message.content || '') })),
     temperature: typeof options.temperature === 'number' && !Number.isNaN(options.temperature) ? options.temperature : undefined,
     max_output_tokens: typeof options.maxTokens === 'number' && !Number.isNaN(options.maxTokens) ? options.maxTokens : undefined,
     ...(Array.isArray(responseTools) && responseTools.length ? { tools: responseTools } : {}),
@@ -697,7 +894,7 @@ async function requestResponseApi({ model, messages, input, tools, previousRespo
 }
 
 function shouldUseTwoPassFallbackReasoning(model) {
-  return options.reasoning && !isReasoningModel(model);
+  return options.deliberate && !isReasoningModel(model);
 }
 
 function injectSystemMessage(messages, message) {
@@ -725,17 +922,17 @@ async function requestPlainModelText({ model, messages, requestOptions }) {
       const response = await requestResponseApi({ model, messages, requestOptions });
       return { text: (response?.output_text || '').trim(), endpoint };
     } catch (err) {
-      if (!isLmStudioModel(model) && endpoint === 'chat' && shouldFallbackToCompletions(err)) {
+      if (options.protocol === 'auto' && !isLmStudioModel(model) && endpoint === 'chat' && shouldFallbackToCompletions(err)) {
         rememberEndpointForModel(model, 'completions', 'chat endpoint rejected this model');
         endpoint = 'completions';
         continue;
       }
-      if (!isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToChat(err)) {
+      if (options.protocol === 'auto' && !isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToChat(err)) {
         rememberEndpointForModel(model, 'chat', 'completions endpoint rejected this model');
         endpoint = 'chat';
         continue;
       }
-      if (!isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToResponses(err)) {
+      if (options.protocol === 'auto' && !isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToResponses(err)) {
         rememberEndpointForModel(model, 'responses', 'completions endpoint failed; using responses API');
         endpoint = 'responses';
         continue;
@@ -757,7 +954,15 @@ async function maybeGenerateFallbackReasoningMessage({ model, messages, requestO
   };
 
   const reasoningMessages = injectSystemMessage(messages, reasoningPrompt);
-  const { text: reasoningNotes } = await requestPlainModelText({ model, messages: reasoningMessages, requestOptions });
+  const reasoningResult = await conversationEngine.run({
+    model,
+    messages: reasoningMessages,
+    protocol: options.protocol,
+    stream: false,
+    signal: requestOptions?.signal,
+    options: { temperature: options.temperature, maxTokens: options.maxTokens },
+  });
+  const reasoningNotes = reasoningResult.text;
   const notes = String(reasoningNotes || '').trim();
   if (!notes) return { message: null, notes: '' };
 
@@ -775,7 +980,7 @@ function getResponseToolCalls(response) {
   return outputItems.filter((item) => item?.type === 'function_call' && typeof item?.name === 'string');
 }
 
-async function chatOnce(userInput) {
+async function legacyChatOnce(userInput) {
   if (options.role && !chatHistory.some(m => m.role === 'system')) {
     chatHistory.push({ role: 'system', content: options.role });
   }
@@ -785,7 +990,8 @@ async function chatOnce(userInput) {
 
   try {
     const model = options.model;
-    const baseMessages = toChatMessages();
+    const historyWindow = selectHistory(toChatMessages(), appConfig.history);
+    const baseMessages = historyWindow.messages;
     const fallbackReasoning = await maybeGenerateFallbackReasoningMessage({
       model,
       messages: baseMessages,
@@ -812,7 +1018,7 @@ async function chatOnce(userInput) {
           response = await requestResponseApi({ model, messages });
         }
       } catch (err) {
-        if (!isLmStudioModel(model) && endpoint === 'chat' && shouldFallbackToCompletions(err)) {
+        if (options.protocol === 'auto' && !isLmStudioModel(model) && endpoint === 'chat' && shouldFallbackToCompletions(err)) {
           rememberEndpointForModel(model, 'completions', 'chat endpoint rejected this model');
           endpoint = 'completions';
           try {
@@ -826,11 +1032,11 @@ async function chatOnce(userInput) {
               throw e2;
             }
           }
-        } else if (!isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToChat(err)) {
+        } else if (options.protocol === 'auto' && !isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToChat(err)) {
           rememberEndpointForModel(model, 'chat', 'completions endpoint rejected this model');
           endpoint = 'chat';
           stream = await requestChatCompletion({ model, messages, stream: true });
-        } else if (!isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToResponses(err)) {
+        } else if (options.protocol === 'auto' && !isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToResponses(err)) {
           rememberEndpointForModel(model, 'responses', 'completions endpoint failed; using responses API');
           endpoint = 'responses';
           response = await requestResponseApi({ model, messages });
@@ -891,7 +1097,7 @@ async function chatOnce(userInput) {
           response = await requestResponseApi({ model, messages });
         }
       } catch (err) {
-        if (!isLmStudioModel(model) && endpoint === 'chat' && shouldFallbackToCompletions(err)) {
+        if (options.protocol === 'auto' && !isLmStudioModel(model) && endpoint === 'chat' && shouldFallbackToCompletions(err)) {
           rememberEndpointForModel(model, 'completions', 'chat endpoint rejected this model');
           endpoint = 'completions';
           try {
@@ -905,11 +1111,11 @@ async function chatOnce(userInput) {
               throw e2;
             }
           }
-        } else if (!isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToChat(err)) {
+        } else if (options.protocol === 'auto' && !isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToChat(err)) {
           rememberEndpointForModel(model, 'chat', 'completions endpoint rejected this model');
           endpoint = 'chat';
           completion = await requestChatCompletion({ model, messages, stream: false });
-        } else if (!isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToResponses(err)) {
+        } else if (options.protocol === 'auto' && !isLmStudioModel(model) && endpoint === 'completions' && shouldFallbackToResponses(err)) {
           rememberEndpointForModel(model, 'responses', 'completions endpoint failed; using responses API');
           endpoint = 'responses';
           response = await requestResponseApi({ model, messages });
@@ -937,6 +1143,64 @@ async function chatOnce(userInput) {
   } catch (err) {
     console.error('Error:', err?.message || err);
     process.exitCode = 1;
+  }
+}
+
+async function chatOnce(userInput) {
+  if (options.role && !chatHistory.some((message) => message.role === 'system')) {
+    chatHistory.push({ role: 'system', content: options.role });
+  }
+  chatHistory.push({ role: 'user', content: buildUserContent(userInput) });
+
+  const spinner = createSpinner().start();
+  const outputWriter = createOutputWriter({ mode: outputMode });
+  let printedDelta = false;
+  try {
+    const baseMessages = toChatMessages();
+    const fallbackReasoning = await maybeGenerateFallbackReasoningMessage({
+      model: options.model,
+      messages: baseMessages,
+    });
+    const fallbackReasoningNotes = fallbackReasoning?.notes || '';
+    const reasoningPrintedEarly = printReasoningAsSoonAsReady(fallbackReasoningNotes);
+    const messages = injectSystemMessage(baseMessages, fallbackReasoning?.message || null);
+    const streamingEnabled = options.stream && !options.dev && outputMode !== 'json';
+    const result = await conversationEngine.run({
+      model: options.model,
+      messages,
+      protocol: options.protocol,
+      stream: streamingEnabled,
+      options: {
+        temperature: options.temperature,
+        maxTokens: options.maxTokens,
+      },
+      onEvent(event) {
+        if (options.quiet) return;
+        if (event.type === 'text-delta' && streamingEnabled && !printedDelta && outputMode !== 'jsonl') {
+          spinner.stop();
+          printedDelta = true;
+        }
+        if (streamingEnabled) outputWriter.event(event);
+      },
+    });
+    spinner.stop(!printedDelta);
+    let reply = String(result.text || '').trim();
+    if (options.dev) {
+      reply = reply.replace(/^```[a-zA-Z0-9_-]*\s*\n?/, '').replace(/\n?```$/, '');
+    }
+    if (!options.quiet) {
+      if (outputMode === 'json') outputWriter.result({ ...result, text: reply });
+      else if (!streamingEnabled) outputWriter.result({ ...result, text: reply });
+      else if (outputMode !== 'jsonl') process.stdout.write('\n');
+    }
+    chatHistory.push({ role: 'assistant', content: reply });
+    await saveSession();
+    if (options.out) fs.writeFileSync(options.out, reply);
+  } catch (error) {
+    spinner.stop();
+    console.error(`Error [${error.category || 'internal'}]: ${error.message || error}`);
+    if (error.action) console.error(error.action);
+    process.exitCode = exitCodeForError(error);
   }
 }
 
@@ -968,7 +1232,7 @@ async function startInteractive() {
     const permsSubs = ['list','clear'];
     const logSubs = ['on','off','set'];
     const debugSubs = ['on','off'];
-    const modelSubs = ['set','temp','maxtokens','reasoning','showreasoning','tools','systemmsg','systemclear'];
+    const modelSubs = ['set','temp','maxtokens','deliberate','tools','systemmsg','systemclear'];
     const diffSubs = ['on','off','threshold','maxlines'];
 
     // File path completions for /save and /log set
@@ -1019,7 +1283,7 @@ async function startInteractive() {
   }
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true, completer });
-  const ask = (q) => new Promise((resolve) => rl.question(q, resolve));
+  const ask = (q, askOptions) => askQuestion(rl, q, askOptions);
   console.log('Interactive mode. Type /help for commands.');
   console.log(`Model: ${options.model}`);
   console.log(`Session file: ${sessionFile || 'N/A'}`);
@@ -1295,8 +1559,9 @@ async function startInteractive() {
   }
 
   async function askYesNo(promptText) {
+    const signal = runModelWithTools._controller?.signal;
     while (true) {
-      const ans = (await ask(`${promptText} [y/n]: `)).trim().toLowerCase();
+      const ans = (await ask(`${promptText} [y/n]: `, { signal })).trim().toLowerCase();
       if (ans === 'y' || ans === 'yes') return true;
       if (ans === 'n' || ans === 'no') return false;
     }
@@ -1792,7 +2057,7 @@ async function startInteractive() {
     }
   }
 
-  async function runModelWithTools() {
+  async function legacyRunModelWithTools() {
     // Note: caller may attach an AbortController through arguments via binding/closure
     const controller = runModelWithTools._controller;
     const model = options.model;
@@ -1909,7 +2174,7 @@ async function startInteractive() {
           requestOptions: controller ? { signal: controller.signal } : undefined,
         });
       } catch (err) {
-        if (!isLmStudioModel(model) && shouldFallbackToCompletions(err)) {
+        if (options.protocol === 'auto' && !isLmStudioModel(model) && shouldFallbackToCompletions(err)) {
           rememberEndpointForModel(model, 'completions', 'chat endpoint rejected this model');
           const fallback = await requestTextCompletion({
             model,
@@ -1957,6 +2222,71 @@ async function startInteractive() {
       await saveSession();
       if (options.out) fs.writeFileSync(options.out, reply);
       break;
+    }
+  }
+
+  async function runModelWithTools() {
+    const controller = runModelWithTools._controller;
+    const baseMessages = toChatMessages();
+    const fallbackReasoning = await maybeGenerateFallbackReasoningMessage({
+      model: options.model,
+      messages: baseMessages,
+      requestOptions: controller ? { signal: controller.signal } : undefined,
+    });
+    const messages = injectSystemMessage(baseMessages, fallbackReasoning?.message || null);
+    const registry = new ToolRegistry();
+    for (const definition of toolDefinitions) {
+      const name = definition?.function?.name;
+      if (!name) continue;
+      registry.register({
+        name,
+        risk: 'ask',
+        inputSchema: definition.function.parameters,
+        maxOutputBytes: 200000,
+        execute: (args) => runLocalTool(name, args),
+      });
+    }
+    const spinner = createSpinner().start();
+    try {
+      const result = await conversationEngine.runWithTools({
+        model: options.model,
+        messages,
+        protocol: options.protocol,
+        stream: false,
+        signal: controller?.signal,
+        registry,
+        toolDefinitions: options.tools ? toolDefinitions : [],
+        maxIterations: 20,
+        authorize: async (toolCall, args) => {
+          const writeTools = new Set(['write_file', 'patch_file', 'run_command', 'run_javascript', 'manage_todo']);
+          const networkTools = new Set(['fetch_url', 'web_search']);
+          const risk = networkTools.has(toolCall.name) ? 'network'
+            : (writeTools.has(toolCall.name) ? 'workspace-write' : 'inspect');
+          const targetPath = ['write_file', 'patch_file', 'read_file', 'read_dir', 'path_exists']
+            .includes(toolCall.name) ? (args.path || args.filepath) : undefined;
+          const decision = evaluatePermission({
+            mode: appConfig.tools.permissionMode,
+            risk,
+            path: targetPath,
+            roots: [process.cwd()],
+          });
+          // Existing executors provide the interactive prompt for ask decisions.
+          return decision === 'ask' ? 'allow' : decision;
+        },
+        options: { temperature: options.temperature, maxTokens: options.maxTokens },
+      });
+      spinner.stop();
+      const additions = result.messages.slice(messages.length);
+      chatHistory.push(...additions);
+      const reply = String(result.text || '').trim();
+      chatHistory.push({ role: 'assistant', content: reply });
+      if (!options.quiet && reply) console.log(formatAssistantOutputForConsole(
+        reply, fallbackReasoning?.notes || '', true,
+      ));
+      await saveSession();
+      if (options.out) fs.writeFileSync(options.out, reply);
+    } finally {
+      spinner.stop();
     }
   }
 
@@ -2009,7 +2339,7 @@ async function startInteractive() {
       console.log('  /perms [list|clear]  View or clear cached file permissions');
       console.log('  /log [on|off|set <file>]  Log tool calls and args to file');
       console.log('  /debug [on|off]      Print tool calls and command outputs');
-      console.log('  /model [set <id>|temp <n>|maxtokens <n>|reasoning <on|off>|showreasoning <on|off>|tools <on|off>|systemmsg <text>|systemclear]');
+      console.log('  /model [set <id>|temp <n>|maxtokens <n>|deliberate <on|off>|tools <on|off>|systemmsg <text>|systemclear]');
       console.log('  /retry               Retry the last assistant response');
       console.log('  /edit                Edit last user message and resend');
       console.log('  /reset               Clear chat history and tool state');
@@ -2194,7 +2524,7 @@ async function startInteractive() {
         const sys = chatHistory.find(m => m.role === 'system');
         const endpointKind = getEndpointForModel(options.model);
         const endpointLabel = endpointKind === 'chat' ? '/v1/chat/completions' : (endpointKind === 'completions' ? '/v1/completions' : '/v1/responses');
-        console.log(`[Model=${options.model}] [endpoint=${endpointLabel}] [temp=${typeof options.temperature === 'number' ? options.temperature : 'default'}] [maxTokens=${typeof options.maxTokens === 'number' ? options.maxTokens : 'default'}] [fallbackReasoning=${getFallbackReasoningStateLabel()}] [showReasoning=${options.showReasoning ? 'on' : 'off'}] [tools=${options.tools ? 'on' : 'off'}]`);
+        console.log(`[Model=${options.model}] [endpoint=${endpointLabel}] [temp=${typeof options.temperature === 'number' ? options.temperature : 'default'}] [maxTokens=${typeof options.maxTokens === 'number' ? options.maxTokens : 'default'}] [deliberate=${getFallbackReasoningStateLabel()}] [tools=${options.tools ? 'on' : 'off'}]`);
         console.log(`System: ${sys ? (sys.content || '').slice(0, 120) + ((sys.content || '').length > 120 ? '…' : '') : '(none)'}`);
       } else if (sub === 'set') {
         const id = parts[2];
@@ -2213,29 +2543,17 @@ async function startInteractive() {
         const v = parseInt(parts[2], 10);
         if (Number.isNaN(v)) console.log('Usage: /model maxtokens <number>');
         else { options.maxTokens = v; console.log(`[Max tokens -> ${v}]`); }
-      } else if (sub === 'reasoning') {
+      } else if (sub === 'deliberate') {
         let parsed;
         try {
           parsed = parseOnOff(parts[2]);
         } catch (_) {
           parsed = null;
         }
-        if (parsed === null) console.log('Usage: /model reasoning <on|off>');
+        if (parsed === null) console.log('Usage: /model deliberate <on|off>');
         else {
-          options.reasoning = parsed;
-          console.log(`[Fallback reasoning -> ${getFallbackReasoningStateLabel()}]`);
-        }
-      } else if (sub === 'showreasoning') {
-        let parsed;
-        try {
-          parsed = parseOnOff(parts[2]);
-        } catch (_) {
-          parsed = null;
-        }
-        if (parsed === null) console.log('Usage: /model showreasoning <on|off>');
-        else {
-          options.showReasoning = parsed;
-          console.log(`[Show reasoning -> ${options.showReasoning ? 'on' : 'off'}]`);
+          options.deliberate = parsed;
+          console.log(`[Deliberate mode -> ${getFallbackReasoningStateLabel()}]`);
         }
       } else if (sub === 'tools') {
         let parsed;
@@ -2261,7 +2579,7 @@ async function startInteractive() {
         await saveSession();
         console.log('[System message cleared]');
       } else {
-        console.log('Usage: /model [set <id>|temp <n>|maxtokens <n>|reasoning <on|off>|showreasoning <on|off>|tools <on|off>|systemmsg <text>|systemclear]');
+        console.log('Usage: /model [set <id>|temp <n>|maxtokens <n>|deliberate <on|off>|tools <on|off>|systemmsg <text>|systemclear]');
       }
       continue;
     }
@@ -2324,12 +2642,14 @@ async function startInteractive() {
       console.error(`Unknown command: ${cmd}. Type /help for commands.`);
       continue;
     }
-    await agenticExchange(input);
+    if (options.tools) await agenticExchange(input);
+    else await chatOnce(input);
   }
   rl.close();
 }
 
 async function main() {
+  if (managementCommandHandled) return;
   if (options.update) {
     runUpdateAndExit();
     return; // process will exit in handler
@@ -2348,21 +2668,7 @@ async function main() {
     return;
   }
 
-  if (options.setDefaultReasoning !== undefined) {
-    const parsed = options.setDefaultReasoning;
-    const cfg = readConfig();
-    cfg.fallbackReasoning = parsed;
-    const ok = writeConfig(cfg);
-    if (ok) {
-      console.log(`Default fallback reasoning set to ${parsed ? 'on' : 'off'}`);
-      process.exit(0);
-    } else {
-      process.exit(1);
-    }
-    return;
-  }
-
-  const interactiveRequested = options.interactive || (!prompt && process.stdin.isTTY);
+  const interactiveRequested = Boolean(resumedSessionName) || options.interactive || (!prompt && process.stdin.isTTY);
   if (interactiveRequested) {
     await startInteractive();
     return;
