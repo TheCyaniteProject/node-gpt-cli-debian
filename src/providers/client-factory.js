@@ -25,6 +25,10 @@ export function createClientFactory({ config, env = process.env, OpenAIClass = O
       client = new OpenAIClass({
         baseURL: config.providers.lmstudio.baseUrl,
         apiKey: env.LM_STUDIO_API_KEY || "lm-studio",
+        organization: null,
+        project: null,
+        // The SDK requires a key at construction even for unauthenticated servers.
+        ...(!env.LM_STUDIO_API_KEY ? { defaultHeaders: { Authorization: null } } : {}),
       });
     } else {
       throw new Error(`Unsupported provider '${provider}'.`);

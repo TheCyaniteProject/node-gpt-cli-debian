@@ -61,8 +61,14 @@ export LM_STUDIO_BASE_URL="http://127.0.0.1:1234/v1"
 gpt providers test lmstudio
 ```
 
-`LM_STUDIO_API_KEY` is optional. LM Studio does not reuse
-`OPENAI_API_KEY`.
+`OPENAI_API_KEY` is only needed for OpenAI models. Set `LM_STUDIO_API_KEY`
+if your LM Studio server requires authentication.
+
+Run the diagnostic from the same shell as `gpt`. If LM Studio runs on
+another machine, use its reachable address in `LM_STUDIO_BASE_URL`.
+For WSL 2 in NAT mode with LM Studio running on Windows, use the Windows
+host IP and enable **Serve on Local Network** in LM Studio. With WSL 2
+mirrored networking, you can use `127.0.0.1`.
 
 ## Quick start
 

@@ -9,6 +9,7 @@ const QUOTA_CODES = new Set([
   "insufficient_quota", "billing_hard_limit_reached", "usage_limit_reached",
   "project_budget_exceeded", "billing_not_active", "credits_exhausted",
 ]);
+const NETWORK_CODES = new Set(["ENOTFOUND", "ECONNREFUSED", "ECONNRESET"]);
 
 /** Normalized application error safe for ordinary terminal and JSON output. */
 export class NormalizedError extends Error {
@@ -23,7 +24,11 @@ export class NormalizedError extends Error {
 export function normalizeError(error, context = {}) {
   if (error instanceof NormalizedError) return error;
   const status = Number.isInteger(error?.status) ? error.status : undefined;
-  const code = error?.code || error?.error?.code;
+  let code = error?.code || error?.error?.code;
+  // SDK connection errors can wrap Node's socket error in a Fetch TypeError.
+  for (let cause = error?.cause, depth = 0; cause && !code && depth < 5; cause = cause.cause, depth++) {
+    code = cause.code;
+  }
   const type = error?.type || error?.error?.type;
   const requestId = error?.request_id || error?.requestId || error?.headers?.["x-request-id"];
   let category = "provider-failure";
@@ -38,7 +43,9 @@ export function normalizeError(error, context = {}) {
     action = "The request was cancelled.";
   } else if (status === 401 || code === "invalid_api_key") {
     category = "invalid-credentials";
-    action = "Check the selected provider credentials and profile.";
+    action = context.provider === "lmstudio"
+      ? "If the LM Studio server requires authentication, set LM_STUDIO_API_KEY to its API token."
+      : "Check the selected provider credentials and profile.";
   } else if (status === 404 || code === "model_not_found") {
     category = "model-unavailable";
     action = "Check the model ID and list models available to this provider/project.";
@@ -51,11 +58,11 @@ export function normalizeError(error, context = {}) {
     else category = "request-rate-limit";
     retryable = true;
     action = "Wait for the provider rate-limit reset and retry.";
-  } else if (error?.code === "ENOTFOUND" || error?.code === "ECONNREFUSED" || error?.code === "ECONNRESET") {
+  } else if (NETWORK_CODES.has(code) || error?.constructor?.name === "APIConnectionError") {
     category = "network";
     retryable = true;
     action = context.provider === "lmstudio"
-      ? "Check that LM Studio is running and its base URL is correct."
+      ? "Check that the LM Studio API server is running and LM_STUDIO_BASE_URL points to an address reachable from this shell."
       : "Check network connectivity and provider reachability.";
   } else if (status >= 500) {
     category = "provider-server";

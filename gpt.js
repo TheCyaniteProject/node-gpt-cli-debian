@@ -18,6 +18,7 @@ import { ToolRegistry } from "./src/tools/registry.js";
 import { evaluatePermission } from "./src/tools/policy.js";
 import { createOutputWriter, resolveOutputMode } from "./src/cli/output.js";
 import { exitCodeForError } from "./src/cli/exit-codes.js";
+import { normalizeError } from "./src/errors/normalize-error.js";
 import { validateNetworkUrl } from "./src/tools/network-policy.js";
 import { askQuestion } from "./src/repl/ask.js";
 
@@ -2318,7 +2319,11 @@ async function startInteractive() {
       if (msg === 'AbortError' || /aborted|abort/i.test(e?.message || '')) {
         console.log('[Cancelled]');
       } else {
-        throw e;
+        const provider = isLmStudioModel(options.model) ? 'lmstudio' : 'openai';
+        const error = normalizeError(e, { provider });
+        if (!['network', 'invalid-credentials'].includes(error.category)) throw e;
+        console.error(`Error [${error.category}${error.code ? ` / ${error.code}` : ''}]: ${error.message}`);
+        console.error(error.action);
       }
     } finally {
       runModelWithTools._controller = null;
