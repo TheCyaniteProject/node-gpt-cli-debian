@@ -324,8 +324,11 @@ await program
   .option('--no-stream', 'Disable streaming output')
   .parseAsync();
 
-const prompt = defaultCommandPrompt?.join(' ');
 const options = program.opts();
+if (!options.session && defaultCommandPrompt?.length === 1 && /\.gptp$/i.test(defaultCommandPrompt[0])) {
+  [resumedSessionName] = defaultCommandPrompt;
+}
+const prompt = resumedSessionName ? undefined : defaultCommandPrompt?.join(' ');
 let outputMode;
 try {
   outputMode = resolveOutputMode(options);
@@ -376,7 +379,7 @@ function runUpdateAndExit() {
 
 // Determine session file: enforce .gptp extension and auto-detect in CWD
 function ensureGptpExt(name) {
-  return name.endsWith('.gptp') ? name : name + '.gptp';
+  return /\.gptp$/i.test(name) ? name : name + '.gptp';
 }
 
 function findCwdSessionFile() {
@@ -403,9 +406,20 @@ if (resumedSessionName) {
   }
 }
 
-if (sessionFile && fs.existsSync(sessionFile)) {
+if (sessionFile && (resumedSessionName || fs.existsSync(sessionFile))) {
   try {
     const parsed = readSession(sessionFile);
+    const { model, provider, protocol } = parsed.metadata || {};
+    if (program.getOptionValueSource('model') === 'default' && typeof model === 'string' && model.trim()) {
+      options.model = resolveModel(model, {
+        defaultProvider: provider || appConfig.defaultProvider,
+        aliases: appConfig.models,
+      }).qualifiedModel;
+    }
+    if (program.getOptionValueSource('protocol') === 'default' &&
+        ['auto', 'responses', 'chat-completions', 'completions'].includes(protocol)) {
+      options.protocol = protocol;
+    }
     chatHistory = parsed.messages;
     todoList = parsed.todo;
     if (parsed.settings?.diffPreview && typeof parsed.settings.diffPreview === 'object') {
@@ -419,20 +433,22 @@ if (sessionFile && fs.existsSync(sessionFile)) {
   } catch (e) {
     console.error(`Unable to load session: ${e?.message || e}`);
     process.exitCode = 1;
+    if (resumedSessionName) process.exit(1);
     sessionFile = undefined;
   }
 }
 
 async function saveSession() {
   if (sessionFile) {
+    const target = resolveModel(options.model, { defaultProvider: appConfig.defaultProvider, aliases: appConfig.models });
     writeSession(sessionFile, {
       version: 1,
       messages: chatHistory,
       todo: todoList,
       settings: { diffPreview },
       metadata: {
-        provider: resolveModel(options.model, { defaultProvider: appConfig.defaultProvider, aliases: appConfig.models }).provider,
-        model: options.model,
+        provider: target.provider,
+        model: target.qualifiedModel,
         protocol: options.protocol,
         updatedAt: new Date().toISOString(),
       },

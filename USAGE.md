@@ -252,6 +252,7 @@ gpt --session project "Start a review"
 gpt sessions list
 gpt sessions show project
 gpt sessions resume project
+gpt project.gptp
 gpt sessions rename project project-v2
 gpt sessions fork project-v2 experiment
 gpt sessions export experiment exported.json
@@ -265,6 +266,9 @@ produce an error and are not silently overwritten.
 If exactly one `.gptp` exists in the current directory, it is announced and
 selected automatically. If multiple sessions exist, none is silently chosen;
 use `--session` or `sessions resume`.
+
+When a session has a saved model and protocol, the CLI restores them. Pass
+`--model` or `--protocol` to override the corresponding saved value.
 
 ## Deliberate mode
 
