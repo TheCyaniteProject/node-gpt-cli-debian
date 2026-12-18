@@ -22,12 +22,13 @@ export const DEFAULT_CONFIG = Object.freeze({
   retry: Object.freeze({ maxAttempts: 3, baseDelayMs: 500, maxDelayMs: 8000, maxElapsedMs: 30000 }),
   tools: Object.freeze({ preset: "coding", permissionMode: "ask" }),
   providers: Object.freeze({
+    openrouter: Object.freeze({ baseUrl: "https://openrouter.ai/api/v1" }),
     lmstudio: Object.freeze({ baseUrl: "http://127.0.0.1:1234/v1" }),
   }),
   models: Object.freeze({}),
 });
 
-const PROVIDERS = new Set(["openai", "lmstudio"]);
+const PROVIDERS = new Set(["openai", "lmstudio", "openrouter"]);
 const PROTOCOLS = new Set(["auto", "responses", "chat-completions", "completions"]);
 
 /** Error raised when persisted or supplied configuration is invalid. */
@@ -42,7 +43,17 @@ export class ConfigError extends Error {
 /** Returns the user configuration path without creating any directories. */
 export function getUserConfigPath(env = process.env, homeDir = os.homedir()) {
   const base = env.XDG_CONFIG_HOME || path.join(homeDir, ".config");
-  return path.join(base, "gpt-cli", "config.json");
+  return configPath(base, "amnestic", "gpt-cli");
+}
+
+function configPath(base, current, legacy) {
+  const preferred = path.join(base, current, "config.json");
+  const old = path.join(base, legacy, "config.json");
+  return !fs.existsSync(preferred) && fs.existsSync(old) ? old : preferred;
+}
+
+export function getProjectConfigPath(cwd = process.cwd()) {
+  return configPath(cwd, ".amnestic", ".gpt");
 }
 
 function readJsonFile(filePath, { optional = true } = {}) {
@@ -65,6 +76,7 @@ function mergeConfig(base, override) {
   merged.providers = {
     ...(base.providers || {}),
     ...(override.providers || {}),
+    openrouter: { ...(base.providers?.openrouter || {}), ...(override.providers?.openrouter || {}) },
     openai: { ...(base.providers?.openai || {}), ...(override.providers?.openai || {}) },
     lmstudio: { ...(base.providers?.lmstudio || {}), ...(override.providers?.lmstudio || {}) },
   };
@@ -109,7 +121,7 @@ export function validateConfig(config) {
       throw new ConfigError("Model aliases must have non-empty names and string targets.");
     }
   }
-  for (const provider of ["openai", "lmstudio"]) {
+  for (const provider of PROVIDERS) {
     const baseUrl = result.providers?.[provider]?.baseUrl;
     if (baseUrl !== undefined) {
       try {
@@ -129,14 +141,21 @@ export function validateConfig(config) {
  */
 export function loadConfig({ env = process.env, cwd = process.cwd(), userPath, projectPath } = {}) {
   const resolvedUserPath = userPath || getUserConfigPath(env);
-  const resolvedProjectPath = projectPath || path.join(cwd, ".gpt", "config.json");
+  const resolvedProjectPath = projectPath || getProjectConfigPath(cwd);
   let config = mergeConfig(DEFAULT_CONFIG, readJsonFile(resolvedUserPath));
   config = mergeConfig(config, readJsonFile(resolvedProjectPath));
   const environment = {};
   if (env.LM_STUDIO_BASE_URL) environment.providers = { lmstudio: { baseUrl: env.LM_STUDIO_BASE_URL } };
+  if (env.OPENROUTER_BASE_URL) {
+    environment.providers ||= {};
+    environment.providers.openrouter = { baseUrl: env.OPENROUTER_BASE_URL };
+  }
   if (env.GPT_DEFAULT_PROVIDER) environment.defaultProvider = env.GPT_DEFAULT_PROVIDER.toLowerCase();
   if (env.GPT_DEFAULT_MODEL) environment.defaultModel = env.GPT_DEFAULT_MODEL;
   if (env.GPT_PROTOCOL) environment.protocol = env.GPT_PROTOCOL;
+  if (env.AMNESTIC_DEFAULT_PROVIDER) environment.defaultProvider = env.AMNESTIC_DEFAULT_PROVIDER.toLowerCase();
+  if (env.AMNESTIC_DEFAULT_MODEL) environment.defaultModel = env.AMNESTIC_DEFAULT_MODEL;
+  if (env.AMNESTIC_PROTOCOL) environment.protocol = env.AMNESTIC_PROTOCOL;
   return validateConfig(mergeConfig(config, environment));
 }
 

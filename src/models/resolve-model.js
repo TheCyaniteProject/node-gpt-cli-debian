@@ -13,12 +13,10 @@ export class ModelResolutionError extends Error {
   }
 }
 
-const PROVIDER_NAMES = new Map([
-  ["oai", "openai"],
-  ["openai", "openai"],
-  ["lms", "lmstudio"],
-  ["lmstudio", "lmstudio"],
-]);
+export const PROVIDER_PREFIXES = Object.freeze({ openai: "oai", lmstudio: "lms", openrouter: "opr" });
+
+const PROVIDER_NAMES = new Map(Object.entries(PROVIDER_PREFIXES)
+  .flatMap(([name, prefix]) => [[name, name], [prefix, name]]));
 
 function expandAlias(value, aliases) {
   let current = value;
@@ -47,7 +45,7 @@ export function resolveModel(modelRef, { defaultProvider = "openai", aliases = {
   if (separator >= 0) {
     const prefix = expanded.slice(0, separator).toLowerCase();
     if (!PROVIDER_NAMES.has(prefix)) {
-      throw new ModelResolutionError(`Unknown provider prefix '${prefix}'. Use openai/oai or lmstudio/lms.`);
+      throw new ModelResolutionError(`Unknown provider prefix '${prefix}'. Use openai/oai, lmstudio/lms or openrouter/opr.`);
     }
     provider = PROVIDER_NAMES.get(prefix);
     model = expanded.slice(separator + 1).trim();
@@ -57,7 +55,7 @@ export function resolveModel(modelRef, { defaultProvider = "openai", aliases = {
     throw new ModelResolutionError(`Unknown default provider '${defaultProvider}'.`);
   }
   if (!model) throw new ModelResolutionError(`Provider prefix '${expanded.slice(0, separator)}' requires a model ID.`);
-  const shortPrefix = provider === "openai" ? "oai" : "lms";
+  const shortPrefix = PROVIDER_PREFIXES[provider];
   return Object.freeze({ requested, provider, model, qualifiedModel: `${shortPrefix}:${model}` });
 }
 

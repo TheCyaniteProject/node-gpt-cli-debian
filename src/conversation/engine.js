@@ -66,39 +66,47 @@ export function createConversationEngine({ config, getClient, capabilityResolver
     async runWithTools({ messages, registry, toolDefinitions, maxIterations = 20, maxToolOutputBytes = 262144, authorize = async () => "allow", ...request }) {
       const conversation = [...messages];
       let totalToolOutputBytes = 0;
+      async function executeTool(toolCall) {
+        let args;
+        try { args = JSON.parse(toolCall.arguments || "{}"); }
+        catch { args = undefined; }
+        let output;
+        if (args === undefined) {
+          output = "Tool error: malformed JSON arguments.";
+        } else {
+          const decision = await authorize(toolCall, args);
+          if (decision !== "allow") output = "Tool error: permission denied.";
+          else {
+            try {
+              request.onEvent?.({ type: "tool-start", toolCall, timestamp: Date.now() });
+              output = await registry.execute(toolCall.name, args, { signal: request.signal });
+            } catch (error) {
+              if (request.signal?.aborted || error?.name === "AbortError" || error?.code === "ABORT_ERR") throw error;
+              output = "Tool error: " + (error?.message || error);
+            }
+          }
+        }
+        if (request.signal?.aborted) throw request.signal.reason || new DOMException("The operation was aborted.", "AbortError");
+        totalToolOutputBytes += Buffer.byteLength(output);
+        if (totalToolOutputBytes > maxToolOutputBytes) throw new Error("Cumulative tool output limit exceeded.");
+        conversation.push({ role: "tool", toolCallId: toolCall.id, content: output });
+        request.onEvent?.({ type: "tool-result", toolCallId: toolCall.id, output, timestamp: Date.now() });
+        return output;
+      }
+      let serverCalls = 0;
+      async function invokeTool(call) {
+        if (++serverCalls > maxIterations) throw new Error("Tool iteration limit exceeded.");
+        conversation.push({ role: "assistant", content: null, toolCalls: [call] });
+        return executeTool(call);
+      }
       for (let iteration = 1; iteration <= maxIterations; iteration += 1) {
         const result = await engine.run({
           ...request, messages: conversation,
-          options: { ...(request.options || {}), tools: toolDefinitions },
+          options: { ...(request.options || {}), tools: toolDefinitions, invokeTool },
         });
         if (!result.toolCalls?.length) return { ...result, messages: conversation };
         conversation.push({ role: "assistant", content: result.text || null, toolCalls: result.toolCalls });
-        for (const toolCall of result.toolCalls) {
-          let args;
-          try { args = JSON.parse(toolCall.arguments || "{}"); }
-          catch { args = undefined; }
-          let output;
-          if (args === undefined) {
-            output = "Tool error: malformed JSON arguments.";
-          } else {
-            const decision = await authorize(toolCall, args);
-            if (decision !== "allow") output = "Tool error: permission denied.";
-            else {
-              try {
-                request.onEvent?.({ type: "tool-start", toolCall, timestamp: Date.now() });
-                output = await registry.execute(toolCall.name, args, { signal: request.signal });
-              } catch (error) {
-                if (request.signal?.aborted || error?.name === "AbortError" || error?.code === "ABORT_ERR") throw error;
-                output = "Tool error: " + (error?.message || error);
-              }
-            }
-          }
-          if (request.signal?.aborted) throw request.signal.reason || new DOMException("The operation was aborted.", "AbortError");
-          totalToolOutputBytes += Buffer.byteLength(output);
-          if (totalToolOutputBytes > maxToolOutputBytes) throw new Error("Cumulative tool output limit exceeded.");
-          conversation.push({ role: "tool", toolCallId: toolCall.id, content: output });
-          request.onEvent?.({ type: "tool-result", toolCallId: toolCall.id, output, timestamp: Date.now() });
-        }
+        for (const toolCall of result.toolCalls) await executeTool(toolCall);
       }
       throw new Error("Tool iteration limit exceeded.");
     },

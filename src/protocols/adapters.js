@@ -130,6 +130,7 @@ export const protocolAdapters = Object.freeze({
   },
   responses: {
     async execute({ client, model, messages, options, stream, signal, emit }) {
+      if (client.runCodex) return client.runCodex({ model, messages, options, stream, signal, emit });
       const payload = {
         model,
         input: responseInput(messages),

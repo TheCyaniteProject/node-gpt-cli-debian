@@ -15,7 +15,9 @@ export function getModelCapabilities(target, override = {}) {
   let protocols = target.provider === "openai"
     ? ["responses", "chat-completions"]
     : ["chat-completions", "responses", "completions"];
-  if (id.includes("instruct") || LEGACY_COMPLETION_PREFIXES.some((prefix) => id.startsWith(prefix))) {
+  if (target.provider === "openrouter") {
+    protocols = ["chat-completions"];
+  } else if (id.includes("instruct") || LEGACY_COMPLETION_PREFIXES.some((prefix) => id.startsWith(prefix))) {
     preferredProtocol = "completions";
     protocols = ["completions"];
   }

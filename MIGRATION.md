@@ -1,14 +1,21 @@
-# Overhaul migration guide
+# Migrating to Amnestic CLI
 
-The overhaul favors one canonical interface over compatibility aliases. The
-executable remains `gpt`; management features now use the `models`,
-`providers`, `config`, `sessions`, `inspect-request`, and `doctor`
-commands.
+On Linux, run `./installer/install.sh -y` to install `~/.local/bin/amnestic`.
+It removes older installer-managed PATH entries for this checkout from
+`~/.profile`. The original `gpt` launcher remains available via `./cli/gpt`
+or `npm link`.
+New configurations use `$XDG_CONFIG_HOME/amnestic/config.json` (normally
+`~/.config/amnestic/config.json`) and `.amnestic/config.json` in the project.
+When a new path is absent, the CLI continues using the corresponding
+`gpt-cli/config.json` or `.gpt/config.json` file. Use `amnestic config sources`
+to check the active paths. The `AMNESTIC_` variables take precedence over
+the corresponding `GPT_` variables.
 
 ## Model addressing
 
-Use `oai:` or `openai:` for OpenAI and `lms:` or `lmstudio:` for LM
-Studio. Unprefixed models use `defaultProvider`, initially `openai`. Provider
+Use `oai:` for OpenAI, `lms:` for LM Studio and `opr:` for OpenRouter.
+Full provider names also work. Set `OPENROUTER_API_KEY` for OpenRouter.
+Unprefixed models use `defaultProvider`, initially `openai`. Provider
 failures never silently move a request to another provider.
 
 ## Configuration and sessions

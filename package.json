@@ -1,26 +1,39 @@
 {
-  "name": "gpt-provider-cli",
+  "name": "amnestic-cli",
   "version": "1.0.0",
-  "main": "gpt.js",
+  "main": "amnestic-cli.js",
   "bin": {
+    "amnestic": "amnestic-cli.js",
     "gpt": "gpt.js"
   },
   "type": "module",
   "scripts": {
-    "start": "node gpt.js",
+    "start": "node amnestic-cli.js",
     "test": "node --test",
-    "check": "node --check gpt.js && node --test"
+    "check": "node --check amnestic-cli.js && node --check gpt.js && node --test"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "description": "Provider-aware OpenAI and LM Studio command-line client",
+  "description": "Amnestic CLI for OpenAI, LM Studio and OpenRouter",
   "engines": {
     "node": ">=20"
   },
-  "files": ["gpt.js", "src", "cli", "installer", "README.md", "USAGE.md", "PLAN.md", "PROJECT_AUDIT.md", "MIGRATION.md"],
+  "files": [
+    "amnestic-cli.js",
+    "gpt.js",
+    "src",
+    "cli",
+    "installer",
+    "README.md",
+    "USAGE.md",
+    "PLAN.md",
+    "PROJECT_AUDIT.md",
+    "MIGRATION.md"
+  ],
   "dependencies": {
     "commander": "^14.0.0",
-    "openai": "^5.6.0"
+    "openai": "^5.6.0",
+    "string-width": "^7.2.0"
   }
 }

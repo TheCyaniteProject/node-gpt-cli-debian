@@ -1,24 +1,31 @@
-# GPT Provider CLI usage
+# Amnestic CLI usage
 
-This reference documents the currently implemented CLI. Run `gpt --help` or
-`gpt <command> --help` to inspect the installed version.
+This reference documents the currently implemented CLI. Run `amnestic --help` or
+`amnestic <command> --help` to inspect the installed version.
 
 ## Command overview
 
 ```text
-gpt [options] [prompt...]
-gpt chat [prompt...]
-gpt doctor
-gpt inspect-request
-gpt config path|get|set|sources
-gpt providers list|test
-gpt models list|info
-gpt sessions list|show|export|delete|rename|resume|fork
+amnestic [options] [prompt...]
+amnestic chat [prompt...]
+amnestic exec [prompt...]
+amnestic resume <session>
+amnestic doctor
+amnestic inspect-request
+amnestic config path|get|set|sources
+amnestic providers list|test
+amnestic models list|info
+amnestic sessions list|show|export|delete|rename|resume|fork
 ```
 
-`chat` is the default command, so `gpt hello world` and
-`gpt chat hello world` are equivalent. With no prompt on an interactive
+`chat` is the default command, so `amnestic hello world` and
+`amnestic chat hello world` are equivalent. With no prompt on an interactive
 terminal, the CLI starts the REPL.
+
+Use `exec` for a single request without local tools. Pass the prompt as arguments
+or pipe it on stdin with no prompt or a single `-`. Sessions are opt-in with
+`--session` for this command. Use `-I "prompt"` to begin an interactive session
+with an initial request.
 
 ## Global options
 
@@ -41,6 +48,7 @@ terminal, the CLI starts the REPL.
 | `--jsonl` | Print normalized streaming events, one JSON object per line. |
 | `-s, --session <name>` | Load or create `<name>.gptp`. |
 | `-I, --interactive` | Start the interactive REPL. |
+| `--no-alt-screen` | Keep interactive chat in your shell scrollback. |
 | `--no-stream` | Disable streaming. |
 | `--update` | Run the transitional legacy updater. |
 
@@ -49,15 +57,39 @@ terminal, the CLI starts the REPL.
 ### Prompt and file examples
 
 ```sh
-gpt Write a release note for version 2
-gpt --in error.log "Find the likely cause"
-gpt --in src/app.js --out review.txt "Review this module"
-gpt --role "Answer as a security reviewer." "Review this design"
-gpt --dev "Write a JavaScript debounce function"
+amnestic Write a release note for version 2
+amnestic --in error.log "Find the likely cause"
+amnestic --in src/app.js --out review.txt "Review this module"
+amnestic --role "Answer as a security reviewer." "Review this design"
+amnestic --dev "Write a JavaScript debounce function"
 ```
 
-The current CLI does not consume piped stdin as prompt input. Use positional
-text or `--in`.
+For piped input, use `git diff | amnestic exec --role "Review this patch"`.
+
+## OpenAI OAuth and Codex usage
+
+Amnestic uses the [Codex App Server](https://developers.openai.com/codex/app-server/)
+from the official `codex` executable on PATH. This integration was tested with
+Codex CLI 0.174.0. Start an interactive session and enter `/login openai`.
+
+- **Browser** opens OpenAI sign-in on this machine. A manual URL is shown as well.
+- **Code** displays [the device sign-in page](https://auth.openai.com/codex/device)
+  and a one-time code. Enter it on that page in a trusted browser. Keep the code private.
+- Choose with the arrow keys and Enter or press 1 or 2. In inline mode, enter
+  the number or name. Esc cancels full-screen login. Use Ctrl+C in inline mode.
+
+After sign-in, all OpenAI turns and model discovery use Codex, including
+`amnestic exec`. The built-in OpenAI default changes to `oai:codex-default`.
+Use `/models oai` to find a supported model. Use `--protocol auto` or
+`--protocol responses`. Codex controls sampling and output limits, so
+`--temperature` and `--max-tokens` apply only to direct provider requests.
+
+Amnestic uses a private Codex home under `$XDG_CONFIG_HOME/amnestic/codex`
+(default `~/.config/amnestic/codex`). Codex manages OAuth credentials there.
+Keep this directory private. Signing out leaves your separate Codex CLI
+login untouched. Failed or expired authorization never triggers an automatic
+API-key retry. Use `/logout openai` to return to API key billing explicitly.
+LM Studio and OpenRouter keep using their own credentials.
 
 ## Providers and model addressing
 
@@ -65,14 +97,16 @@ Supported canonical providers:
 
 - `openai`, alias `oai`
 - `lmstudio`, alias `lms`
+- `openrouter`, alias `opr` (Chat Completions)
 
 Examples:
 
 ```sh
-gpt -m oai:gpt-4.1-mini "Hello"
-gpt -m openai:gpt-4.1-mini "Hello"
-gpt -m lms:qwen3-coder "Hello"
-gpt -m lmstudio:qwen3-coder "Hello"
+amnestic -m oai:gpt-4.1-mini "Hello"
+amnestic -m openai:gpt-4.1-mini "Hello"
+amnestic -m lms:qwen3-coder "Hello"
+amnestic -m lmstudio:qwen3-coder "Hello"
+amnestic -m opr:openai/gpt-4.1-mini "Hello"
 ```
 
 Unprefixed models use `defaultProvider`. An explicit prefix always wins.
@@ -82,9 +116,9 @@ different provider automatically.
 ### Provider commands
 
 ```sh
-gpt providers list
-gpt providers test openai
-gpt providers test lmstudio
+amnestic providers list
+amnestic providers test openai
+amnestic providers test lmstudio
 ```
 
 `providers test` checks the models endpoint without sending prompt content. It
@@ -94,10 +128,10 @@ normalized safe error when unsuccessful.
 ### Model commands
 
 ```sh
-gpt models list
-gpt models list --provider openai
-gpt models list --provider lmstudio
-gpt models info oai:gpt-4.1-mini
+amnestic models list
+amnestic models list --provider openai
+amnestic models list --provider lmstudio
+amnestic models info oai:gpt-4.1-mini
 ```
 
 `models list` queries the selected provider. `models info` shows resolved
@@ -119,8 +153,8 @@ Aliases are stored in the `models` configuration object:
 Then use:
 
 ```sh
-gpt -m fast "Summarize this"
-gpt -m local "Explain this code"
+amnestic -m fast "Summarize this"
+amnestic -m local "Explain this code"
 ```
 
 Alias cycles and unknown provider prefixes are rejected.
@@ -135,8 +169,8 @@ The supported values are:
 - `completions`: legacy text prompt serialization
 
 ```sh
-gpt --protocol responses -m oai:gpt-4.1-mini "Hello"
-gpt --protocol chat-completions -m lms:qwen3-coder "Hello"
+amnestic --protocol responses -m oai:gpt-4.1-mini "Hello"
+amnestic --protocol chat-completions -m lms:qwen3-coder "Hello"
 ```
 
 An explicit unsupported protocol is rejected before a request. Explicit
@@ -151,10 +185,10 @@ Normal mode streams answer text when supported. Status and errors use stderr;
 answer data uses stdout.
 
 ```sh
-gpt "Explain atomic writes"
-gpt --raw "Return one word"
-gpt --json --no-stream "Give a status"
-gpt --jsonl "Stream a status"
+amnestic "Explain atomic writes"
+amnestic --raw "Return one word"
+amnestic --json --no-stream "Give a status"
+amnestic --jsonl "Stream a status"
 ```
 
 - `--raw`: answer text only
@@ -178,19 +212,19 @@ CLI flags > environment > project configuration > user configuration > defaults
 
 Paths:
 
-- User: `$XDG_CONFIG_HOME/gpt-cli/config.json`
-- Fallback user path: `~/.config/gpt-cli/config.json`
-- Project: `<current-directory>/.gpt/config.json`
+- User: `$XDG_CONFIG_HOME/amnestic/config.json`
+- Fallback user path: `~/.config/amnestic/config.json`
+- Project: `<current-directory>/.amnestic/config.json`
 
 Commands:
 
 ```sh
-gpt config path
-gpt config sources
-gpt config get defaultProvider
-gpt config get history
-gpt config set defaultProvider lmstudio
-gpt config set timeoutMs 90000
+amnestic config path
+amnestic config sources
+amnestic config get defaultProvider
+amnestic config get history
+amnestic config set defaultProvider lmstudio
+amnestic config set timeoutMs 90000
 ```
 
 `config set` parses `true`, `false`, and integer values; other values
@@ -231,14 +265,16 @@ zero. Tool-call/result groups are never split.
 
 | Variable | Purpose |
 | --- | --- |
+| `OPENROUTER_API_KEY` | OpenRouter credential. |
+| `OPENROUTER_BASE_URL` | Override `https://openrouter.ai/api/v1`. |
 | `OPENAI_API_KEY` | OpenAI API credential. |
 | `OPENAI_ORG_ID` | Optional OpenAI organization. |
 | `OPENAI_PROJECT_ID` | Optional OpenAI project. |
 | `LM_STUDIO_BASE_URL` | LM Studio-compatible base URL. |
 | `LM_STUDIO_API_KEY` | Optional LM Studio credential. |
-| `GPT_DEFAULT_PROVIDER` | Override default provider. |
-| `GPT_DEFAULT_MODEL` | Override default model. |
-| `GPT_PROTOCOL` | Override default protocol. |
+| `AMNESTIC_DEFAULT_PROVIDER` | Override default provider. |
+| `AMNESTIC_DEFAULT_MODEL` | Override default model. |
+| `AMNESTIC_PROTOCOL` | Override default protocol. |
 | `XDG_CONFIG_HOME` | Override user configuration root. |
 
 ## Sessions
@@ -248,22 +284,22 @@ TODO state, selected settings, and provider/model/protocol metadata. Credentials
 are not stored.
 
 ```sh
-gpt --session project "Start a review"
-gpt sessions list
-gpt sessions show project
-gpt sessions resume project
-gpt project.gptp
-gpt sessions rename project project-v2
-gpt sessions fork project-v2 experiment
-gpt sessions export experiment exported.json
-gpt sessions delete experiment --force
+amnestic --session project "Start a review"
+amnestic sessions list
+amnestic sessions show project
+amnestic sessions resume project
+amnestic project.gptp
+amnestic sessions rename project project-v2
+amnestic sessions fork project-v2 experiment
+amnestic sessions export experiment exported.json
+amnestic sessions delete experiment --force
 ```
 
 Session writes use a temporary file and atomic rename. Current object-based and
 legacy top-level message-array sessions are migrated when read. Corrupt sessions
 produce an error and are not silently overwritten.
 
-If exactly one `.gptp` exists in the current directory, it is announced and
+For chat, if exactly one `.gptp` exists in the current directory, it is announced and
 selected automatically. If multiple sessions exist, none is silently chosen;
 use `--session` or `sessions resume`.
 
@@ -273,7 +309,7 @@ When a session has a saved model and protocol, the CLI restores them. Pass
 ## Deliberate mode
 
 ```sh
-gpt --deliberate "Compare these approaches"
+amnestic --deliberate "Compare these approaches"
 ```
 
 Deliberate mode makes an extra request using the selected provider and model,
@@ -293,16 +329,36 @@ Interactive control:
 Start with:
 
 ```sh
-gpt
-gpt chat
-gpt --interactive
-gpt sessions resume project
+amnestic
+amnestic chat
+amnestic --interactive
+amnestic sessions resume project
 ```
+
+Interactive chat uses the alternate screen when both input and output are
+terminals. One-shot commands, pipes, machine-readable output, and `TERM=dumb`
+skip it. Use `amnestic --no-alt-screen` for the inline interface.
+
+In full-screen mode, the prompt stays below the transcript. Page Up and Page
+Down scroll through up to 5,000 lines. Tab completes commands. Terminals with
+bracketed paste support let you paste several lines and submit them together
+with Enter. Esc cancels a model request or dismisses its pending approval.
+Ctrl+C clears a draft or cancels an active request. At an empty prompt,
+Ctrl+D or `/exit` restores the previous screen. Use `/save <file>` to keep
+an unsaved conversation before leaving.
 
 Useful slash commands:
 
 | Command | Purpose |
 | --- | --- |
+| `/login` | List active OAuth providers. |
+| `/login openai` | Choose Browser or Code to sign in. |
+| `/logout openai` | Sign out of OpenAI in Amnestic. |
+| `/status` | Show workspace and session details. |
+| `/new` | Detach the session and clear conversation, todos and approvals. |
+| `/models [provider]` | List models with provider prefixes. |
+| `/model <id>` | Switch models and keep prior context. |
+| `/diff` | Show tracked Git changes since HEAD. |
 | `/help` | Show interactive help. |
 | `/exit` | Exit the REPL. |
 | `/clear` | Clear the terminal. |
@@ -333,9 +389,8 @@ Useful slash commands:
 | `/todo complete ...` | Complete a TODO. |
 | `/todo delete ...` | Delete a TODO. |
 
-Pressing `F` during an active interactive request attempts cancellation.
-Tool-disabled interactive turns use the shared streaming conversation path.
-Tool-enabled turns currently use bounded non-streaming model iterations.
+In inline mode, Esc or `F` cancels a tool-enabled model request.
+Interactive replies stream by default. Use `--no-stream` to wait for each complete reply.
 
 ## Tools
 
@@ -376,10 +431,10 @@ targets.
 ## Diagnostics
 
 ```sh
-gpt doctor
-gpt inspect-request
-gpt inspect-request --model lms:qwen3-coder
-gpt inspect-request --protocol chat-completions
+amnestic doctor
+amnestic inspect-request
+amnestic inspect-request --model lms:qwen3-coder
+amnestic inspect-request --protocol chat-completions
 ```
 
 `doctor` checks Node version, configuration path, workspace availability,
@@ -409,7 +464,7 @@ action where available. Ordinary failures should not expose SDK stack traces.
 
 ```sh
 export OPENAI_API_KEY="your-api-key"
-gpt providers test openai
+amnestic providers test openai
 ```
 
 API billing is separate from ChatGPT subscriptions. Check the API project,
@@ -421,15 +476,15 @@ Start the LM Studio local server, confirm its port, then run:
 
 ```sh
 export LM_STUDIO_BASE_URL="http://127.0.0.1:1234/v1"
-gpt providers test lmstudio
-gpt models list --provider lmstudio
+amnestic providers test lmstudio
+amnestic models list --provider lmstudio
 ```
 
 ### Model unavailable
 
 ```sh
-gpt models list --provider openai
-gpt models list --provider lmstudio
+amnestic models list --provider openai
+amnestic models list --provider lmstudio
 ```
 
 Check the provider prefix and whether the active OpenAI project or LM Studio
@@ -438,9 +493,9 @@ server exposes the requested model.
 ### Configuration errors
 
 ```sh
-gpt config path
-gpt config sources
-gpt doctor
+amnestic config path
+amnestic config sources
+amnestic doctor
 ```
 
 Configuration JSON, enum values, URLs, history limits, and timeout ranges are
@@ -452,6 +507,4 @@ validated at startup.
 - Shell completion generation is not implemented.
 - Director/Fleet orchestration is not exposed through the CLI.
 - Some slash-command parsing and individual tool executors remain transitional.
-- Tool-enabled interactive responses are non-streaming.
-- Piped standard input is not consumed as a prompt.
 

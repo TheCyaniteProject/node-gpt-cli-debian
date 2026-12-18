@@ -36,3 +36,19 @@ test("configuration writes are atomic and versioned", () => {
   assert.deepEqual(fs.readdirSync(root), ["config.json"]);
 });
 
+
+test("Amnestic settings override legacy files and environment variables", t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "amnestic-config-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const env = { XDG_CONFIG_HOME: cwd };
+  const load = () => loadConfig({ env, cwd });
+  for (const folder of ["gpt-cli", "amnestic", ".gpt", ".amnestic"]) {
+    fs.mkdirSync(path.join(cwd, folder));
+    fs.writeFileSync(path.join(cwd, folder, "config.json"), JSON.stringify({ defaultModel: folder }));
+    assert.equal(load().defaultModel, folder);
+  }
+  env.GPT_DEFAULT_PROVIDER = "lmstudio";
+  env.AMNESTIC_DEFAULT_PROVIDER = "openrouter";
+  assert.equal(load().defaultProvider, "openrouter");
+  assert.equal(load().providers.openrouter.baseUrl, "https://openrouter.ai/api/v1");
+});

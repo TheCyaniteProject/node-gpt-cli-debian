@@ -1,6 +1,6 @@
-# GPT Provider CLI
+# Amnestic CLI
 
-A provider-aware command-line client for OpenAI and LM Studio, written in modern
+A provider-aware command-line client for OpenAI, LM Studio and OpenRouter, written in modern
 JavaScript for Node.js. It supports one-shot prompts, interactive conversations,
 streaming, persistent sessions, local tools, multiple OpenAI-compatible request
 protocols, and human- or machine-readable output.
@@ -14,7 +14,8 @@ executors still use transitional internals; see [Current limitations](#current-l
 
 - Node.js 20 or newer
 - npm
-- For OpenAI: an API key in `OPENAI_API_KEY`
+- For OpenAI, use Codex sign-in or set `OPENAI_API_KEY`
+- For OpenRouter, set `OPENROUTER_API_KEY`
 - For LM Studio: a running local server, normally at
   `http://127.0.0.1:1234/v1`
 
@@ -22,7 +23,19 @@ A ChatGPT subscription does not include OpenAI API usage or credits.
 
 ## Install
 
-From the repository:
+On Linux, run the installer from the checkout as your regular user.
+
+```sh
+./installer/install.sh -y
+amnestic --help
+```
+
+This installs an executable at `~/.local/bin/amnestic`. If that directory is
+missing from PATH, the installer adds it to `~/.profile`. Start a new login
+shell to pick up profile changes. The launcher points to this checkout, so
+rerun the installer if you move it. Omit `-y` for optional provider prompts.
+
+For npm linking on other platforms or to install both `amnestic` and `gpt`:
 
 ```sh
 npm install
@@ -32,39 +45,77 @@ npm link
 Alternatively, run the platform launcher directly:
 
 ```sh
-./cli/gpt --help
+./cli/amnestic --help
 ```
 
 Windows:
 
 ```bat
-cli\gpt.cmd --help
+cli\amnestic.cmd --help
 ```
 
-The repository also contains transitional Linux/WSL and Windows installers in
+The repository also contains Linux/WSL and Windows installers in
 `installer/`. Review those scripts before using them. The legacy update command
 has not yet been replaced with the planned verified, versioned update mechanism.
 
+## Quick start
+
+Run `amnestic` to open the full-screen workspace. Page Up and Page Down scroll
+the conversation while the prompt stays visible. Exit with `/exit` or Ctrl+D
+to restore your shell. Use `amnestic --no-alt-screen` for inline chat.
+
+Use `/models opr` to discover
+OpenRouter models and `/model opr:openai/gpt-4.1-mini` to switch. Switching
+preserves the conversation, so the next request includes prior context.
+Use `/new` first to start with a fresh conversation.
+
+`/status` shows the current directory, model, session and tool permissions.
+`/diff` shows tracked changes since HEAD. Press Tab for command completion
+or Esc to cancel a tool-enabled request.
+
+```sh
+amnestic -m oai:gpt-4.1-mini
+amnestic -m lms:qwen3-coder
+git diff | amnestic exec -m opr:openai/gpt-4.1-mini -r "Review this patch"
+```
+
 ## Provider setup
 
-OpenAI:
+OpenRouter uses Chat Completions and accepts vendor-qualified IDs, including variant suffixes.
+
+```sh
+export OPENROUTER_API_KEY="your-api-key"
+amnestic providers test opr
+amnestic models list --provider opr
+```
+
+### OpenAI with Codex
+
+Install the [official Codex CLI](https://developers.openai.com/codex/cli/) on
+your PATH. Run `amnestic`, enter `/login openai`, and choose **Browser** or
+**Code**. Check active OAuth logins with `/login`. Signed-in OpenAI requests
+use your Codex allowance, including one-shot requests in later sessions.
+Use `/models oai` to see available models and `/model oai:codex-default` to
+let Codex choose. Use `/logout openai` to return to API key mode.
+
+### OpenAI with an API key
 
 ```sh
 export OPENAI_API_KEY="your-api-key"
-gpt providers test openai
+amnestic providers test openai
 ```
 
 LM Studio:
 
 ```sh
 export LM_STUDIO_BASE_URL="http://127.0.0.1:1234/v1"
-gpt providers test lmstudio
+amnestic providers test lmstudio
 ```
 
-`OPENAI_API_KEY` is only needed for OpenAI models. Set `LM_STUDIO_API_KEY`
+`OPENAI_API_KEY` is only needed in OpenAI API key mode. Set `LM_STUDIO_API_KEY`
 if your LM Studio server requires authentication.
 
-Run the diagnostic from the same shell as `gpt`. If LM Studio runs on
+Run the diagnostic from the same shell as `amnestic`. If LM Studio runs on
 another machine, use its reachable address in `LM_STUDIO_BASE_URL`.
 For WSL 2 in NAT mode with LM Studio running on Windows, use the Windows
 host IP and enable **Serve on Local Network** in LM Studio. With WSL 2
@@ -75,40 +126,40 @@ mirrored networking, you can use `127.0.0.1`.
 One-shot prompt:
 
 ```sh
-gpt Explain why atomic file writes matter
+amnestic Explain why atomic file writes matter
 ```
 
 Interactive mode:
 
 ```sh
-gpt chat
+amnestic chat
 ```
 
 Select OpenAI or LM Studio explicitly:
 
 ```sh
-gpt --model oai:gpt-4.1-mini "Summarize this directory"
-gpt --model lms:qwen3-coder "Explain this function"
+amnestic --model oai:gpt-4.1-mini "Summarize this directory"
+amnestic --model lms:qwen3-coder "Explain this function"
 ```
 
 Use a session:
 
 ```sh
-gpt --session overhaul "Review the current architecture"
-gpt sessions resume overhaul
+amnestic --session overhaul "Review the current architecture"
+amnestic sessions resume overhaul
 ```
 
 Machine-readable output:
 
 ```sh
-gpt --json --no-stream "Return a short status"
-gpt --jsonl "Stream a short status"
+amnestic --json --no-stream "Return a short status"
+amnestic --jsonl "Stream a short status"
 ```
 
 ## Core capabilities
 
-- OpenAI and LM Studio operate independently.
-- Model prefixes: `oai:`, `openai:`, `lms:`, and `lmstudio:`.
+- OpenAI, LM Studio and OpenRouter operate independently.
+- Model prefixes: `oai:`, `openai:`, `lms:`, `lmstudio:`, `opr:` and `openrouter:`.
 - Responses, Chat Completions, and legacy Completions adapters.
 - Capability-based automatic protocol selection or explicit `--protocol`.
 - Streaming and cancellation-aware shared conversation engine.
@@ -131,23 +182,23 @@ CLI > environment > project > user > built-in defaults
 User configuration:
 
 ```text
-$XDG_CONFIG_HOME/gpt-cli/config.json
-~/.config/gpt-cli/config.json
+$XDG_CONFIG_HOME/amnestic/config.json
+~/.config/amnestic/config.json
 ```
 
 Project configuration:
 
 ```text
-<workspace>/.gpt/config.json
+<workspace>/.amnestic/config.json
 ```
 
 Inspect configuration:
 
 ```sh
-gpt config path
-gpt config sources
-gpt config get history.maxTurns
-gpt config set history.maxTurns 10
+amnestic config path
+amnestic config sources
+amnestic config get history.maxTurns
+amnestic config set history.maxTurns 10
 ```
 
 ## Safety
@@ -189,6 +240,3 @@ Linux, Windows, and macOS.
 - Director/Fleet orchestration is not exposed by the CLI.
 - Some interactive slash-command parsing and individual tool executors remain
   transitional while they are moved into declarative registries.
-- Tool-enabled interactive responses currently use non-streaming model turns.
-- Standard input is not yet consumed as a prompt; provide positional prompt text
-  or use `--in`.

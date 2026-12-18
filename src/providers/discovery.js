@@ -10,7 +10,7 @@ import { normalizeError } from "../errors/normalize-error.js";
 /** Lists normalized model records exposed by a provider's models endpoint. */
 export async function listProviderModels({ provider, client, signal }) {
   try {
-    const page = await client.models.list({}, { signal });
+    const page = await client.models.list({ signal });
     const data = Array.isArray(page?.data) ? page.data : [];
     return data
       .filter((model) => typeof model?.id === "string")
