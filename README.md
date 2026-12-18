@@ -162,6 +162,49 @@ amnestic --json --no-stream "Return a short status"
 amnestic --jsonl "Stream a short status"
 ```
 
+## Using the engine from a GUI
+
+Install this package in the GUI's Node.js backend and import it by package name.
+Importing the package does not parse arguments or start a terminal. Each
+`createChatEngine()` instance owns one conversation. Workspace tools and
+attachments use the Node process's working directory.
+
+```js
+import { createChatEngine } from "amnestic-cli";
+
+const chat = createChatEngine({
+  options: { model: "lms:local", tools: false },
+  onEvent(event) {
+    if (event.type === "text-delta") console.log(event.delta);
+  },
+});
+
+const controller = new AbortController();
+const result = await chat.send("Explain this project", { signal: controller.signal });
+// result.text contains the complete answer. Render it only once.
+```
+
+Call `controller.abort()` to cancel. Await each turn before switching models
+or changing sessions. For a tool-enabled client, set `tools: true` and supply
+an async `confirm({ message, preview, code, summary, signal })` callback.
+Display the supplied details and return `true` to approve. Prompts default to
+denial. Operations already allowed by the permission mode or cached grants
+can run without a prompt. Use `chat.setPermissionMode(mode)` or
+`chat.setPlan(true)` to change the policy and clear grants.
+
+- Read `chat.state.chatHistory`, `chat.state.todoList`, `chat.state.totals`
+  and `chat.context(draft)` for the current view.
+- Use `await chat.send(undefined, { retry: true })` to retry the last prompt.
+  Pass replacement text to edit it. Use `{ oneShot: true }` for CLI exec behavior.
+- Use `await chat.saveSession(file)` to enable automatic saves, then
+  `chat.loadSession(file)`, `chat.exportSession(file)`, or `await chat.compact()`.
+  `chat.reset()` starts a detached conversation.
+- Use `await chat.switchModel(id)`, `await chat.manageTodo({ action: "list" })`,
+  and `chat.undo.files()` for model, task and edit controls.
+
+The lower-level `createConversationEngine()` remains available for clients
+that supply their own messages and provider clients.
+
 ## Core capabilities
 
 - OpenAI, LM Studio and OpenRouter operate independently.

@@ -1,7 +1,7 @@
 {
   "name": "amnestic-cli",
   "version": "1.0.0",
-  "main": "amnestic-cli.js",
+  "main": "src/conversation/engine.js",
   "bin": {
     "amnestic": "amnestic-cli.js",
     "gpt": "gpt.js"
