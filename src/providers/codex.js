@@ -90,7 +90,11 @@ export function createCodex({
     },
   };
 
-  return { active, logins, login, logout, models,
+  async function rateLimits(signal) {
+    return authenticated(signal, rpc => rpc.call("account/rateLimits/read", { excludeResetCreditDetails: true }));
+  }
+
+  return { active, logins, login, logout, models, rateLimits,
     runCodex: request => authenticated(request.signal, rpc => runTurn(rpc, request)) };
 }
 

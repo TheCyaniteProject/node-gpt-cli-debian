@@ -24,6 +24,7 @@ import { validateNetworkUrl } from "./src/tools/network-policy.js";
 import { askQuestion } from "./src/repl/ask.js";
 
 import { openScreen, useScreen } from "./src/repl/screen.js";
+import { createUsageMonitor } from "./src/repl/codex-usage.js";
 import { createDisplay } from "./src/repl/display.js";
 
 const program = new Command();
@@ -1271,16 +1272,26 @@ function interactiveModelLabel() {
 }
 
 async function startInteractive() {
+  const showCodexUsage = () => usingCodex(identify(options.model).provider);
+  const usage = createUsageMonitor(codex, () => screen?.redraw());
   const status = () => ({
     model: interactiveModelLabel(),
+    usage: showCodexUsage() ? usage.summary() : null,
     tools: options.tools ? appConfig.tools.permissionMode : 'off',
     directory: process.cwd(),
     session: sessionFile,
   });
   const screen = useScreen(options, outputMode) ? openScreen({ complete: completer, status }) : null;
+  if (screen && showCodexUsage()) usage.refresh();
+  const timer = screen && setInterval(() => {
+    if (showCodexUsage()) usage.refresh(true);
+    else usage.clear();
+  }, 60000);
   try {
-    await interactiveLoop(screen, completer);
+    await interactiveLoop(screen, completer, usage, showCodexUsage);
   } finally {
+    clearInterval(timer);
+    usage.clear();
     screen?.close();
   }
 
@@ -1300,7 +1311,7 @@ async function startInteractive() {
 
   function completer(line) {
     const commands = [
-      '/login','/login openai','/logout openai','/status','/new','/models','/help','/exit','/save','/todo','/perms','/log','/debug','/model','/retry','/edit','/reset','/restart','/clear','/diff'
+      '/login','/logout','/status','/new','/models','/help','/exit','/save','/todo','/perms','/log','/debug','/model','/retry','/edit','/reset','/restart','/clear','/diff'
     ];
     const todoSubs = ['list','add','update','complete','delete'];
     const permsSubs = ['list','clear'];
@@ -1308,6 +1319,12 @@ async function startInteractive() {
     const debugSubs = ['on','off'];
     const modelSubs = ['oai:', 'lms:', 'opr:', ...Object.keys(appConfig.models), 'set','temp','maxtokens','deliberate','tools','systemmsg','systemclear'];
     const diffSubs = ['on','off','threshold','maxlines'];
+
+    const auth = line.match(/^\/log(?:in|out)\s+(\S*)$/);
+    if (auth) {
+      const fragment = auth[1];
+      return ['openai'.startsWith(fragment) ? ['openai'] : [], fragment];
+    }
 
     // File path completions for /save and /log set
     if (line.startsWith('/save ')) {
@@ -1367,7 +1384,7 @@ async function chooseLoginMethod(ask) {
   }
 }
 
-async function interactiveLoop(screen, completer) {
+async function interactiveLoop(screen, completer, usage, showCodexUsage) {
   if (options.role) chatHistory.push({ role: 'system', content: options.role });
   const ui = createDisplay();
   const console = screen?.console || globalThis.console;
@@ -1379,6 +1396,7 @@ async function interactiveLoop(screen, completer) {
       directory: process.cwd(),
       session: sessionFile || 'unsaved',
       ...(target.provider === 'openai' ? { auth: codex.active() ? 'Codex OAuth' : 'API key' } : {}),
+      ...(showCodexUsage() ? usage.details() : {}),
       protocol: selectProtocol(getModelCapabilities(target), options.protocol).protocol,
       tools: options.tools ? appConfig.tools.permissionMode : 'off',
       turns: chatHistory.filter(m => m.role === 'user').length,
@@ -1397,6 +1415,7 @@ async function interactiveLoop(screen, completer) {
       if (message.role === 'assistant' && message.content) console.log('• ' + message.content);
     }
   } else {
+    if (showCodexUsage()) await usage.refresh();
     showStatus();
     console.log(ui.dim('  /model to switch  ·  /help for commands  ·  Tab to complete'));
   }
@@ -2450,7 +2469,15 @@ async function interactiveLoop(screen, completer) {
     else await chatOnce(prompt, screen);
   }
   while (!rl.closed) {
-    if (!screen) console.log(ui.dim('\n  ' + ui.clean(interactiveModelLabel()) + '  ·  tools ' + (options.tools ? 'on' : 'off')));
+    const showUsage = showCodexUsage();
+    if (showUsage) {
+      const loading = usage.refresh();
+      if (!screen) await loading;
+    } else usage.clear();
+    if (!screen) {
+      const quota = showUsage ? '  ·  ' + usage.summary() : '';
+      console.log(ui.dim('\n  ' + ui.clean(interactiveModelLabel()) + quota + '  ·  tools ' + (options.tools ? 'on' : 'off')));
+    }
     const input = await ask(ui.accent('› '));
     if (!input) continue;
     const command = input.trim();
@@ -2472,6 +2499,7 @@ async function interactiveLoop(screen, completer) {
       }
       try {
         if (action === '/logout') {
+          usage.clear();
           await codex.logout();
           if (options.model === 'oai:codex-default') options.model = appConfig.defaultModel;
           console.log('Signed out of OpenAI. OpenAI requests now require OPENAI_API_KEY.');
@@ -2487,6 +2515,7 @@ async function interactiveLoop(screen, completer) {
           else rl.on('SIGINT', cancel);
           try {
             await codex.login(method, screen?.notice || console.log, signal);
+            usage.clear();
           } finally {
             if (screen) {
               screen.notice('');
@@ -2503,6 +2532,7 @@ async function interactiveLoop(screen, completer) {
       continue;
     }
     if (command === '/status') {
+      if (showCodexUsage()) await usage.refresh(true);
       showStatus();
       continue;
     }

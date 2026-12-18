@@ -84,6 +84,13 @@ Use `/models oai` to find a supported model. Use `--protocol auto` or
 `--protocol responses`. Codex controls sampling and output limits, so
 `--temperature` and `--max-tokens` apply only to direct provider requests.
 
+When an OpenAI model is selected with OAuth, the footer shows the percentage
+used in the five-hour and weekly Codex windows. Full-screen mode checks
+usage once a minute. Inline mode checks at the next prompt after a minute.
+Run `/status` to refresh immediately and see local reset times. Only windows
+reported by Codex are shown. A failed read displays “Usage unavailable”
+and leaves chat available.
+
 Amnestic uses a private Codex home under `$XDG_CONFIG_HOME/amnestic/codex`
 (default `~/.config/amnestic/codex`). Codex manages OAuth credentials there.
 Keep this directory private. Signing out leaves your separate Codex CLI

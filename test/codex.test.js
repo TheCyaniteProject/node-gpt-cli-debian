@@ -19,6 +19,7 @@ function fixture(t) {
     async call(method, params) {
       calls.push({ method, params });
       switch (method) {
+        case "account/rateLimits/read": return { rateLimits: { primary: { usedPercent: 12, windowDurationMins: 300 } } };
         case "account/read": return { account: this.account };
         case "account/logout": this.account = null; return {};
         case "account/login/start": return {
@@ -59,6 +60,7 @@ test("Code displays only the device challenge and persists login across runs", a
   const next = f.create();
   assert.deepEqual(await next.logins(), ["openai"]);
   assert.equal((await next.models.list()).data[0].id, "example");
+  assert.equal((await next.rateLimits()).rateLimits.primary.usedPercent, 12);
   await next.logout();
   assert.deepEqual(await codex.logins(), []);
 });

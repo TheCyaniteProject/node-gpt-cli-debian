@@ -88,7 +88,7 @@ export function openScreen({ status, complete, input = process.stdin, output = p
       return;
     }
     const clip = text => wrapLine(ui.clean(text), width)[0];
-    const { model, tools, directory, session } = status();
+    const { model, tools, directory, session, usage } = status();
     const location = ui.clean("  ·  " + directory + (session ? "  ·  " + session : ""));
     const header = ui.accent(" Amnestic CLI") + ui.dim(wrapLine(location, width - 13)[0]);
     const divider = ui.dim("─".repeat(width));
@@ -160,7 +160,9 @@ export function openScreen({ status, complete, input = process.stdin, output = p
       body.fill("");
       body.splice(0, Math.min(page, details.length), ...details.slice(start, start + page));
     }
-    const footer = clip(" " + model + "  ·  tools " + tools);
+    const info = " " + model + "  ·  tools " + tools;
+    const quota = usage ? "  ·  " + usage : "";
+    const footer = clip(usage && widthOf(info + quota) > width ? " " + usage + "  · " + info : info + quota);
     const rows = [header, divider, ...body.map(text => text.startsWith("› ") ? ui.accent(text) : text),
       divider, ...composer, ui.dim(clip(hint)), ui.dim(footer)];
     let frame = "\x1b[?25l";
@@ -275,7 +277,7 @@ export function openScreen({ status, complete, input = process.stdin, output = p
   input.resume();
   output.write("\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[H");
   schedule();
-  return { ask, close, write, select,
+  return { ask, close, write, select, redraw: schedule,
     notice(text) { notice = clean(text); offset = 0; schedule(); },
     console: { log, error: log, clear },
     setCancel(handler) { cancel = handler; schedule(); } };
