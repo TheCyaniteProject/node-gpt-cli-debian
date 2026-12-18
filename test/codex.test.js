@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createCodex } from "../src/providers/codex.js";
 import { withCodex } from "../src/providers/codex-rpc.js";
@@ -120,7 +121,9 @@ test("stdio bridge isolates credentials, preserves early notifications and cance
   const controller = new AbortController();
   const methods = [];
   function launch(command, args, { env }) {
-    assert.equal(command, "codex");
+    assert.equal(command, process.execPath);
+    assert.ok(args[0].endsWith(join("@openai", "codex", "bin", "codex.js")));
+    assert.deepEqual(args.slice(1, 4), ["app-server", "--listen", "stdio://"]);
     assert.equal(env.CODEX_HOME, f.home);
     assert.equal(env.OPENAI_API_KEY, undefined);
     assert.equal(env.CODEX_API_KEY, undefined);
@@ -142,4 +145,16 @@ test("stdio bridge isolates credentials, preserves early notifications and cance
     await rpc.next();
   }, launch), { name: "AbortError" });
   assert.ok(methods.includes("account/login/cancel"));
+});
+
+test("the private OAuth runtime works without a codex command on PATH", async t => {
+  const { home } = fixture(t);
+  const account = await withCodex(home, AbortSignal.timeout(15000),
+    rpc => rpc.call("account/read", { refreshToken: false }),
+    (command, args, options) => {
+      // Use an empty search directory even when npm prepends node_modules/.bin.
+      options.env.PATH = home;
+      return spawn(command, args, options);
+    });
+  assert.equal(account.account, null);
 });

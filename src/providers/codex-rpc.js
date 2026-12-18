@@ -1,6 +1,19 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const repair = "Reinstall Amnestic with optional dependencies enabled (npm install --include=optional).";
+
+// Resolve lazily so a missing platform binary only affects OAuth requests.
+function runtimeLauncher() {
+  try {
+    return require.resolve("@openai/codex/bin/codex.js");
+  } catch (cause) {
+    throw new Error(`Amnestic's OpenAI runtime is missing. ${repair}`, { cause });
+  }
+}
 
 // One private stdio server per operation. Codex owns OAuth, refresh and storage.
 export async function withCodex(home, signal, operation, launch = spawn) {
@@ -10,7 +23,7 @@ export async function withCodex(home, signal, operation, launch = spawn) {
   for (const key of Object.keys(env)) {
     if (/^(OPENAI_|CODEX_API_KEY|OPENROUTER_API_KEY|LM_STUDIO_API_KEY)/.test(key)) delete env[key];
   }
-  const child = launch("codex", ["app-server", "--listen", "stdio://",
+  const child = launch(process.execPath, [runtimeLauncher(), "app-server", "--listen", "stdio://",
     "-c", 'cli_auth_credentials_store="file"', "-c", 'forced_login_method="chatgpt"'], {
     env, cwd: home, stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
   });
@@ -21,8 +34,8 @@ export async function withCodex(home, signal, operation, launch = spawn) {
   const send = message => child.stdin.write(JSON.stringify(message) + "\n");
   function fail(error) {
     failure = error.code === "ENOENT"
-      ? new Error("Install the official Codex CLI and make codex available on PATH to use OpenAI login.")
-      : new Error("Codex App Server stopped. Check your Codex CLI installation.");
+      ? new Error(`Unable to start Amnestic's OpenAI runtime. ${repair}`)
+      : new Error(`Amnestic's OpenAI runtime stopped. ${repair}`);
     lines.close();
   }
   child.once("error", fail);
@@ -30,7 +43,7 @@ export async function withCodex(home, signal, operation, launch = spawn) {
   async function read() {
     const { done, value } = await iterator.next();
     signal?.throwIfAborted();
-    if (done) throw failure || new Error("Codex App Server closed unexpectedly. Check your Codex CLI version.");
+    if (done) throw failure || new Error(`Amnestic's OpenAI runtime closed unexpectedly on ${process.platform}-${process.arch}. ${repair}`);
     return JSON.parse(value);
   }
   const rpc = {

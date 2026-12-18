@@ -45,7 +45,7 @@ pushd "%~dp0.." >nul 2>&1 || (
     exit /b 1
 )
 echo Running npm install in "%CD%"...
-npm install >nul 2>&1
+call npm install --include=optional >nul 2>&1
 if %errorlevel%==0 (
     echo npm install succeeded.
 ) else (

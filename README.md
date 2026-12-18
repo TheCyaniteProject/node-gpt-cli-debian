@@ -91,8 +91,10 @@ amnestic models list --provider opr
 
 ### OpenAI with Codex
 
-Install the [official Codex CLI](https://developers.openai.com/codex/cli/) on
-your PATH. Run `amnestic`, enter `/login openai`, and choose **Browser** or
+Amnestic installs its own OpenAI runtime through npm. No separate Codex
+installation or PATH configuration is required.
+
+Run `amnestic`, enter `/login openai`, and choose **Browser** or
 **Code**. Check active OAuth logins with `/login`. Signed-in OpenAI requests
 use your Codex allowance, including one-shot requests in later sessions.
 Use `/models oai` to see available models and `/model oai:codex-default` to

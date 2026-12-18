@@ -82,7 +82,7 @@ fi
 
 if command -v npm >/dev/null 2>&1; then
     echo "Running npm install in $project_dir"
-    (cd "$project_dir" && npm install --no-audit --no-fund)
+    (cd "$project_dir" && npm install --include=optional --no-audit --no-fund)
 else
     echo "npm not found; skipping npm install" >&2
 fi

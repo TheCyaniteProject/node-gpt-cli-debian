@@ -68,9 +68,12 @@ For piped input, use `git diff | amnestic exec --role "Review this patch"`.
 
 ## OpenAI OAuth and Codex usage
 
-Amnestic uses the [Codex App Server](https://developers.openai.com/codex/app-server/)
-from the official `codex` executable on PATH. This integration was tested with
-Codex CLI 0.174.0. Start an interactive session and enter `/login openai`.
+Start an interactive session and enter `/login openai`. Amnestic runs the
+[Codex App Server](https://developers.openai.com/codex/app-server/) from its
+own pinned npm dependency. It never looks up `codex` on PATH. Existing
+Amnestic logins continue to work. If you previously skipped optional
+dependencies, run `npm install --include=optional` in the checkout to get
+the native runtime for Linux, macOS or Windows on x64 or ARM64.
 
 - **Browser** opens OpenAI sign-in on this machine. A manual URL is shown as well.
 - **Code** displays [the device sign-in page](https://auth.openai.com/codex/device)
