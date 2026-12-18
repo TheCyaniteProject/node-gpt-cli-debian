@@ -14,7 +14,7 @@ import { selectProtocol } from "../protocols/select-protocol.js";
 import { withRetry } from "../reliability/retry.js";
 
 /** Creates a conversation engine scoped to an application configuration. */
-export function createConversationEngine({ config, getClient, capabilityResolver = getModelCapabilities, adapters = protocolAdapters }) {
+export function createConversationEngine({ config, getClient, onResult = () => {}, capabilityResolver = getModelCapabilities, adapters = protocolAdapters }) {
   const engine = {
     /** Executes one model turn and emits normalized lifecycle and text events. */
     async run({ model: modelRef, messages, protocol = config.protocol, stream = true, signal, options = {}, onEvent = () => {} }) {
@@ -51,6 +51,7 @@ export function createConversationEngine({ config, getClient, capabilityResolver
           onRetry: ({ attempt, delayMs, error }) => emit({ type: "retry", attempt, delayMs, category: error.category }),
         });
         const normalized = Object.freeze({ ...result, ...context, durationMs: Date.now() - startedAt });
+        onResult(normalized, target);
         emit({ type: "response-complete", ...normalized });
         return normalized;
       } catch (error) {

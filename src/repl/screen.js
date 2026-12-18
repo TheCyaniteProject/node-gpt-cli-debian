@@ -3,6 +3,7 @@ import { PassThrough, Writable } from "node:stream";
 import { format, stripVTControlCharacters } from "node:util";
 import stringWidth from "string-width";
 import { askQuestion } from "./ask.js";
+import { commands } from "./commands.js";
 import { createDisplay } from "./display.js";
 
 // Keep each multi-line paste in one readline history entry across Node versions.
@@ -44,6 +45,21 @@ export function openScreen({ status, complete, input = process.stdin, output = p
   const wasRaw = Boolean(input.isRaw);
   const transcript = [];
   let menu, notice = "";
+  let suggestion = 0, dismissed = false, lastEscape = 0;
+  function suggestions() {
+    if (question !== "›" || dismissed || editor.cursor !== editor.line.length) return [];
+    if (!/^\/\S*$/.test(editor.line) && !/(?:^|\s)@\S*$/.test(editor.line)) return [];
+    const hits = complete(editor.line)[0];
+    if (!editor.line.startsWith("/")) return hits;
+    return hits.filter(hit => hit.startsWith(editor.line)).sort((a, b) =>
+      Number(b === editor.line) - Number(a === editor.line));
+  }
+  function replaceDraft(text) {
+    editor.line = text.replace(/\r?\n/g, lineBreak);
+    editor.cursor = editor.line.length;
+    suggestion = 0;
+    schedule();
+  }
   let paste = null;
   let pending = "", offset = 0, page = 1, question = null, cancel;
   let closed = false, scheduled, previous = [], activity = 0;
@@ -88,7 +104,7 @@ export function openScreen({ status, complete, input = process.stdin, output = p
       return;
     }
     const clip = text => wrapLine(ui.clean(text), width)[0];
-    const { model, tools, directory, session, usage } = status();
+    const { model, tools, directory, session, usage, context } = status(question === "›" ? editor.line : "");
     const location = ui.clean("  ·  " + directory + (session ? "  ·  " + session : ""));
     const header = ui.accent(" Amnestic CLI") + ui.dim(wrapLine(location, width - 13)[0]);
     const divider = ui.dim("─".repeat(width));
@@ -147,13 +163,27 @@ export function openScreen({ status, complete, input = process.stdin, output = p
     body.reverse();
     while (body.length < page) body.push("");
     if (offset) hint = " ↑ Scrolled up " + offset + " lines   PgDn to return";
-    if (menu) {
-      body.fill("");
-      const choices = menu.choices.map((label, index) =>
-        (index === menu.index ? " › " : "   ") + (index + 1) + "  " + label);
-      body.splice(0, Math.min(page, choices.length), ...choices.slice(0, page));
-      composer[0] = ui.accent(clip(" " + menu.title));
-      hint = " ↑↓ choose   Enter confirm   Esc cancel";
+    const matches = suggestions();
+    if (menu || matches.length) {
+      const choices = menu ? menu.choices : matches;
+      const index = menu ? menu.index : suggestion;
+      const count = Math.min(page, menu ? page : 7, Math.max(1, choices.length));
+      const first = Math.max(0, Math.min(index - Math.floor(count / 2), choices.length - count));
+      const list = choices.slice(first, first + count).map((label, i) => {
+        const n = i + first;
+        const description = !menu && commands[label.slice(1)];
+        const prefix = menu && !menu.search ? (n + 1) + "  " : "";
+        const row = clip((n === index ? " › " : "   ") + prefix +
+          (description ? label.padEnd(15) + description : label));
+        return n === index ? ui.accent(row) : row;
+      });
+      if (menu) {
+        body.fill("");
+        composer[0] = ui.accent(clip(" " + menu.title + (menu.search ? "  › " + menu.query : "")));
+      }
+      if (!list.length) list.push(" No matches");
+      body.splice(menu ? 0 : page - count, count, ...list);
+      hint = " ↑↓ choose   " + (menu?.search ? "Type to filter   " : "") + "Enter select   Esc cancel";
     } else if (notice) {
       const details = notice.split("\n").flatMap(line => wrapLine(line, width));
       const start = Math.max(0, details.length - page - offset);
@@ -162,7 +192,9 @@ export function openScreen({ status, complete, input = process.stdin, output = p
     }
     const info = " " + model + "  ·  tools " + tools;
     const quota = usage ? "  ·  " + usage : "";
-    const footer = clip(usage && widthOf(info + quota) > width ? " " + usage + "  · " + info : info + quota);
+    const metrics = quota + (context ? "  ·  " + context : "");
+    const footer = clip(widthOf(info + metrics) <= width ? info + metrics :
+      widthOf(" " + model + metrics) <= width ? " " + model + metrics : metrics.trimStart().replace(/^· */, " ") + "  · " + info);
     const rows = [header, divider, ...body.map(text => text.startsWith("› ") ? ui.accent(text) : text),
       divider, ...composer, ui.dim(clip(hint)), ui.dim(footer)];
     let frame = "\x1b[?25l";
@@ -176,11 +208,15 @@ export function openScreen({ status, complete, input = process.stdin, output = p
 
   async function ask(prompt, options) {
     question = ui.clean(prompt).trim();
+    dismissed = false;
+    suggestion = 0;
     offset = 0;
     if (question !== "›") log(prompt);
     schedule();
     try {
-      const answer = (await askQuestion(editor, "", options)).replaceAll(lineBreak, "\n");
+      const response = askQuestion(editor, "", options);
+      if (options?.initial) replaceDraft(options.initial);
+      const answer = (await response).replaceAll(lineBreak, "\n");
       if (answer.trim()) log("› " + answer);
       return answer;
     } finally {
@@ -189,10 +225,10 @@ export function openScreen({ status, complete, input = process.stdin, output = p
     }
   }
 
-  function select(title, choices) {
+  function select(title, choices, search = false) {
     offset = 0;
     return new Promise(resolve => {
-      menu = { title, choices, index: 0, resolve };
+      menu = { title, choices, all: choices, query: "", search, index: 0, resolve };
       schedule();
     });
   }
@@ -217,11 +253,15 @@ export function openScreen({ status, complete, input = process.stdin, output = p
     } else if (menu) {
       if (["up", "down", "tab"].includes(key.name)) {
         const count = menu.choices.length;
-        menu.index = (menu.index + (key.name === "up" ? -1 : 1) + count) % count;
+        if (count) menu.index = (menu.index + (key.name === "up" ? -1 : 1) + count) % count;
       } else if (key.name === "escape" || (key.ctrl && key.name === "c")) {
         menu.resolve(null);
         menu = null;
-      } else if (["return", "enter"].includes(key.name) || menu.choices[Number(str) - 1]) {
+      } else if (menu.search && (key.name === "backspace" || (str && !key.ctrl && !key.meta && str >= " "))) {
+        menu.query = key.name === "backspace" ? menu.query.slice(0, -1) : menu.query + str;
+        menu.choices = menu.all.filter(item => item.toLowerCase().includes(menu.query.toLowerCase()));
+        menu.index = 0;
+      } else if (menu.choices.length && (["return", "enter"].includes(key.name) || menu.choices[Number(str) - 1])) {
         menu.resolve(menu.choices[Number(str) - 1] || menu.choices[menu.index]);
         menu = null;
       }
@@ -240,7 +280,36 @@ export function openScreen({ status, complete, input = process.stdin, output = p
       cancel();
     } else if (question && !(key.ctrl && key.name === "z")) {
       offset = 0;
-      editor.write(str, key);
+      const items = suggestions();
+      const enter = key.name === "return" || key.name === "enter";
+      if (key.name === "escape") {
+        if (question === "›" && Date.now() - lastEscape < 1000) {
+          replaceDraft("/edit");
+          editor.write("\r", { name: "return" });
+          lastEscape = 0;
+        } else {
+          lastEscape = Date.now();
+          dismissed = true;
+        }
+      } else if (question === "›" && (key.sequence === "\x1b[13;2u" || key.sequence === "\n" ||
+        (enter && (key.shift || key.meta)))) {
+        const cursor = editor.cursor;
+        replaceDraft(editor.line.slice(0, cursor) + lineBreak + editor.line.slice(cursor));
+        editor.cursor = cursor + 1;
+      } else if (items.length && ["up", "down"].includes(key.name)) {
+        suggestion = (suggestion + (key.name === "up" ? -1 : 1) + items.length) % items.length;
+      } else if (items.length && (key.name === "tab" || (enter && items[suggestion] !== editor.line))) {
+        const [_, fragment] = complete(editor.line);
+        const hit = items[suggestion];
+        const isFile = hit.startsWith("@");
+        replaceDraft(editor.line.slice(0, editor.line.length - fragment.length) + hit + (isFile ? " " : ""));
+        if (enter && !isFile) editor.write("\r", { name: "return" });
+      } else {
+        lastEscape = 0;
+        suggestion = 0;
+        dismissed = false;
+        editor.write(str, key);
+      }
     }
     schedule();
   }

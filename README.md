@@ -137,6 +137,10 @@ Interactive mode:
 amnestic chat
 ```
 
+Type `/` to browse commands. Try `/models` to search a provider, `/plan` to
+inspect a project before editing, or `/resume` to reopen a saved session.
+See the [interactive command reference](USAGE.md#interactive-commands).
+
 Select OpenAI or LM Studio explicitly:
 
 ```sh

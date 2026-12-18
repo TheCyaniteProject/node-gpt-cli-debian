@@ -14,7 +14,13 @@ export async function listProviderModels({ provider, client, signal }) {
     const data = Array.isArray(page?.data) ? page.data : [];
     return data
       .filter((model) => typeof model?.id === "string")
-      .map((model) => ({ id: model.id, ownedBy: model.owned_by, created: model.created }))
+      .map((model) => ({
+        id: model.id, ownedBy: model.owned_by, created: model.created,
+        ...(model.context_length > 0 ? { contextWindow: Number(model.context_length) } : {}),
+        ...(model.pricing?.prompt >= 0 && model.pricing?.completion >= 0 ? {
+          pricing: { prompt: Number(model.pricing.prompt), completion: Number(model.pricing.completion) },
+        } : {}),
+      }))
       .sort((a, b) => a.id.localeCompare(b.id));
   } catch (error) {
     throw normalizeError(error, { provider });

@@ -83,7 +83,8 @@ test("interactive streaming prints once, switches models and detaches saved hist
     child.kill();
     rmSync(dir, { recursive: true, force: true });
   });
-  const commands = ["/model lms:local", "/new", "/exit"];
+  const commands = ["/model lms:local", "/model default opr:vendor/model:free",
+    "/model default bad:model", "/model default", "/status", "/new", "/exit"];
   let stdout = "", stderr = "";
   child.stdout.on("data", data => {
     stdout += data;
@@ -94,6 +95,12 @@ test("interactive streaming prints once, switches models and detaches saved hist
   assert.equal(code, 0, stderr);
   assert.equal(stdout.split("first reply").length, 2, stderr + stdout);
   assert.match(stdout, /Model switched to lms:local/);
+  assert.match(stdout, /Default model set to opr:vendor\/model:free/);
+  assert.match(stdout, /model\s+lms:local/);
+  assert.match(stderr, /Unknown provider prefix/);
+  assert.match(stderr, /Usage: \/model default <id>/);
+  const config = JSON.parse(readFileSync(join(dir, "amnestic", "config.json"), "utf8"));
+  assert.equal(config.defaultModel, "opr:vendor/model:free");
   assert.match(stdout, /session\s+unsaved/);
   const saved = JSON.parse(readFileSync(join(dir, "sample.gptp"), "utf8"));
   assert.equal(saved.metadata.model, "lms:local");

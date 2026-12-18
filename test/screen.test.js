@@ -97,3 +97,23 @@ test("login selector supports arrows, Enter, number shortcuts and cancellation",
   input.emit("keypress", "\x1b", { name: "escape" });
   assert.equal(await cancel, null);
 });
+
+test("picker filters by typing and permits choosing results beyond the viewport", async t => {
+  const { input, screen } = terminal(t);
+  const picked = screen.select("Model", Array.from({ length: 20 }, (_, i) => "model-" + i), true);
+  input.write("19\r");
+  assert.equal(await picked, "model-19");
+});
+
+test("Shift+Enter inserts a newline and double Escape opens prompt editing", async t => {
+  const { input, screen } = terminal(t);
+  const draft = screen.ask("› ");
+  input.write("one\x1b[13;2utwo\r");
+  assert.equal(await draft, "one\ntwo");
+  const edit = screen.ask("› ");
+  for (let i = 0; i < 2; i++) input.emit("keypress", "\x1b", { name: "escape" });
+  assert.equal(await edit, "/edit");
+  const edited = screen.ask("New message: ", { initial: "previous" });
+  input.write("!\r");
+  assert.equal(await edited, "previous!");
+});

@@ -63,6 +63,7 @@ export const protocolAdapters = Object.freeze({
       const payload = {
         model,
         messages: chatMessages(messages),
+        ...(options.reasoning ? { reasoning_effort: options.reasoning } : {}),
         ...samplingOptions(options, "max_tokens"),
         ...(options.tools?.length ? { tools: options.tools } : {}),
         ...(stream ? { stream: true, stream_options: { include_usage: true } } : {}),
@@ -134,6 +135,7 @@ export const protocolAdapters = Object.freeze({
       const payload = {
         model,
         input: responseInput(messages),
+        ...(options.reasoning ? { reasoning: { effort: options.reasoning } } : {}),
         ...samplingOptions(options, "max_output_tokens"),
         ...(options.tools?.length ? { tools: responseTools(options.tools) } : {}),
         ...(stream ? { stream: true } : {}),

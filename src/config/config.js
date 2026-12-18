@@ -159,6 +159,15 @@ export function loadConfig({ env = process.env, cwd = process.cwd(), userPath, p
   return validateConfig(mergeConfig(config, environment));
 }
 
+export function readUserConfig() {
+  return validateConfig(readJsonFile(getUserConfigPath()));
+}
+
+/** Save a user preference without copying project or environment overrides. */
+export function saveDefaultModel(defaultModel, filePath = getUserConfigPath()) {
+  writeUserConfig({ ...readJsonFile(filePath), defaultModel }, { filePath });
+}
+
 /** Atomically writes validated user configuration with restrictive permissions. */
 export function writeUserConfig(config, { filePath = getUserConfigPath() } = {}) {
   const validated = validateConfig(config);

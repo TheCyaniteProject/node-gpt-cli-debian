@@ -357,7 +357,23 @@ Ctrl+C clears a draft or cancels an active request. At an empty prompt,
 Ctrl+D or `/exit` restores the previous screen. Use `/save <file>` to keep
 an unsaved conversation before leaving.
 
-Useful slash commands:
+### Interactive commands
+
+In full-screen mode, type `/` and use the arrow keys to browse commands.
+Tab completes a selection and Enter runs it. Press Esc twice to edit the
+previous prompt. Shift+Enter inserts a newline on terminals that report the
+modifier. Alt+Enter and Ctrl+J also insert newlines.
+
+Type `@` and part of a filename for fuzzy completion. Submitting a prompt
+with `@src/main.js` or `@"file name.txt"` sends the file contents to the
+selected model. Use `!git status` to run a local shell command directly.
+Shell commands run even in plan mode and their output stays local.
+
+The footer estimates tokens from message text and the current draft.
+When model capacity is unknown, it shows the history budget if configured.
+Use `/config contextWindow 128000` to supply a capacity in tokens.
+Usage costs depend on provider reports or prices discovered by `/models`.
+Compaction and review both make model requests.
 
 | Command | Purpose |
 | --- | --- |
@@ -366,7 +382,27 @@ Useful slash commands:
 | `/logout openai` | Sign out of OpenAI in Amnestic. |
 | `/status` | Show workspace and session details. |
 | `/new` | Detach the session and clear conversation, todos and approvals. |
-| `/models [provider]` | List models with provider prefixes. |
+| `/models [provider] [filter]` | Search and select a model, e.g. `/models opr llama`. |
+| `/providers` | Check provider hosts, authentication and availability. |
+| `/model alias <name> <id>` | Save a short name for a model. |
+| `/model reasoning <level>` | Set reasoning effort where supported. Use `auto` to reset. |
+| `/model fallback <id>` | Ask before retrying a failed request on another model. Use `off` to disable. |
+| `/usage` | Show session tokens, cost when available and applicable OAuth limits. |
+| `/context` | Inspect estimated space and omitted turns. |
+| `/compact` | Summarize the conversation and retain originals for export. |
+| `/resume [file]` | Pick a local `.gptp` session or open a file. |
+| `/fork [name]` | Continue in a separate session file. |
+| `/rename [name]` | Rename the saved session. |
+| `/export [file]` | Export Markdown by default or specify a `.json` or `.md` file. |
+| `/copy` | Copy the latest reply using the system clipboard or terminal clipboard support. |
+| `/permissions [mode]` | Choose the tool permission mode. |
+| `/plan [on/off]` | Toggle planning with read-only model tools. |
+| `/review [focus]` | Review staged and unstaged changes, optionally including untracked files. |
+| `/undo` | Restore the last agent file writes and patches in this session if unchanged since. Shell edits are excluded. |
+| `/config [key] [value]` | Browse or edit supported user settings. |
+| `/init` | Generate a starter AGENTS.md if missing. |
+| `/update` | Check the CLI Git checkout and confirm a fast-forward update. |
+| `/version` | Show version and build information. |
 | `/model <id>` | Switch models and keep prior context. |
 | `/diff` | Show tracked Git changes since HEAD. |
 | `/help` | Show interactive help. |
@@ -379,6 +415,7 @@ Useful slash commands:
 | `/restart` | Reset the active conversation state. |
 | `/model` | Show current model settings. |
 | `/model set <id>` | Change model. |
+| `/model default <id>` | Save a default for future sessions without switching the active model. Aliases resolve to provider-qualified IDs. |
 | `/model temp <n>` | Change temperature. |
 | `/model maxtokens <n>` | Change output-token limit. |
 | `/model deliberate <on|off>` | Toggle deliberate mode. |

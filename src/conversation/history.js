@@ -9,7 +9,7 @@
 /** Estimates message tokens conservatively without requiring a model tokenizer. */
 export function estimateMessageTokens(message) {
   const content = typeof message?.content === "string" ? message.content : JSON.stringify(message?.content ?? "");
-  const metadata = JSON.stringify({ tool_calls: message?.tool_calls, tool_call_id: message?.tool_call_id });
+  const metadata = JSON.stringify({ tool_calls: message?.toolCalls ?? message?.tool_calls, tool_call_id: message?.toolCallId ?? message?.tool_call_id });
   return Math.ceil((content.length + metadata.length) / 4) + 4;
 }
 

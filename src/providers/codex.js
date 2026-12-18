@@ -136,9 +136,9 @@ async function runTurn(rpc, { model, messages, options, emit, signal }) {
   const items = historyItems(messages.slice(0, -1));
   if (items.length) await rpc.call("thread/inject_items", { threadId, items });
   const { turn } = await rpc.call("turn/start", {
-    threadId, input: [{ type: "text", text: last.content, text_elements: [] }],
+    threadId, ...(options.reasoning ? { effort: options.reasoning } : {}), input: [{ type: "text", text: last.content, text_elements: [] }],
   });
-  let text = "", usage, currentItem;
+  let text = "", usage, currentItem, contextWindow;
   while (true) {
     const { method, params, id } = await rpc.next();
     if (params?.threadId !== threadId || (params.turnId && params.turnId !== turn.id)) {
@@ -162,9 +162,10 @@ async function runTurn(rpc, { model, messages, options, emit, signal }) {
       emit({ type: "text-delta", delta });
     } else if (method === "thread/tokenUsage/updated") {
       usage = params.tokenUsage.total;
+      contextWindow = params.tokenUsage.modelContextWindow;
     } else if (method === "turn/completed" && params.turn.id === turn.id) {
       if (params.turn.status !== "completed") throw new Error(params.turn.error?.message || "Codex turn interrupted.");
-      return { text, usage, toolCalls: [], finishReason: "completed", requestId: turn.id };
+      return { text, usage, contextWindow, toolCalls: [], finishReason: "completed", requestId: turn.id };
     }
   }
 }
