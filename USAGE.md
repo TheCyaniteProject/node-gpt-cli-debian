@@ -88,7 +88,7 @@ Use `/models oai` to find a supported model. Use `--protocol auto` or
 `--temperature` and `--max-tokens` apply only to direct provider requests.
 
 When an OpenAI model is selected with OAuth, the footer shows the percentage
-used in the five-hour and weekly Codex windows. Full-screen mode checks
+remaining in the five-hour and weekly Codex windows. Full-screen mode checks
 usage once a minute. Inline mode checks at the next prompt after a minute.
 Run `/status` to refresh immediately and see local reset times. Only windows
 reported by Codex are shown. A failed read displays “Usage unavailable”
@@ -349,7 +349,9 @@ Interactive chat uses the alternate screen when both input and output are
 terminals. One-shot commands, pipes, machine-readable output, and `TERM=dumb`
 skip it. Use `amnestic --no-alt-screen` for the inline interface.
 
-In full-screen mode, the prompt stays below the transcript. Page Up and Page
+In full-screen mode, the status box scrolls with the transcript. Once the box
+scrolls out of view, a compact header shows the working directory. Use
+`/clear` to clear the transcript and bring the box back. Page Up and Page
 Down scroll through up to 5,000 lines. Tab completes commands. Terminals with
 bracketed paste support let you paste several lines and submit them together
 with Enter. Esc cancels a model request or dismisses its pending approval.
@@ -368,6 +370,11 @@ Type `@` and part of a filename for fuzzy completion. Submitting a prompt
 with `@src/main.js` or `@"file name.txt"` sends the file contents to the
 selected model. Use `!git status` to run a local shell command directly.
 Shell commands run even in plan mode and their output stays local.
+
+`/cd` changes the directory for subsequent tools, attachments and local commands
+in this CLI process. It keeps the conversation, active session file and loaded
+settings, and clears cached approvals and undo history when the directory
+changes. The parent shell keeps its original working directory.
 
 The footer estimates tokens from message text and the current draft.
 When model capacity is unknown, it shows the history budget if configured.
@@ -388,6 +395,7 @@ Compaction and review both make model requests.
 | `/model reasoning <level>` | Set reasoning effort where supported. Use `auto` to reset. |
 | `/model fallback <id>` | Ask before retrying a failed request on another model. Use `off` to disable. |
 | `/usage` | Show session tokens, cost when available and applicable OAuth limits. |
+| `/cd [path]` | Show the working directory or change it. Use `/cd ..`, `/cd ~/projects`, or `/cd -` to return to the previous directory. Paths may contain spaces. |
 | `/context` | Inspect estimated space and omitted turns. |
 | `/compact` | Summarize the conversation and retain originals for export. |
 | `/resume [file]` | Pick a local `.gptp` session or open a file. |

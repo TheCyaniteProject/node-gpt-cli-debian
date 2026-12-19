@@ -1,5 +1,6 @@
 export const commands = {
   login: "List OAuth logins or sign in with openai", logout: "Sign out of openai",
+  cd: "Show or change the working directory · /cd <path> or /cd -",
   status: "Show workspace and session", new: "Start a fresh conversation",
   models: "Search models by provider", model: "Switch model or adjust settings",
   usage: "Session tokens, cost and account limits", context: "Inspect context and remaining space",

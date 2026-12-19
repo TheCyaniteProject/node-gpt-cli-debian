@@ -61,6 +61,7 @@ export function openScreen({ status, complete, input = process.stdin, output = p
     schedule();
   }
   let paste = null;
+  const headerRows = 2;
   let pending = "", offset = 0, page = 1, question = null, cancel;
   let closed = false, scheduled, previous = [], activity = 0;
   const sink = new Writable({ write(_chunk, _encoding, done) { schedule(); done(); } });
@@ -104,9 +105,7 @@ export function openScreen({ status, complete, input = process.stdin, output = p
       return;
     }
     const clip = text => wrapLine(ui.clean(text), width)[0];
-    const { model, tools, directory, session, usage, context } = status(question === "›" ? editor.line : "");
-    const location = ui.clean("  ·  " + directory + (session ? "  ·  " + session : ""));
-    const header = ui.accent(" Amnestic CLI") + ui.dim(wrapLine(location, width - 13)[0]);
+    const { model, tools, directory, session, usage, context, card } = status(question === "›" ? editor.line : "");
     const divider = ui.dim("─".repeat(width));
     const promptWidth = width - 3;
     const line = editor.line || "";
@@ -136,7 +135,7 @@ export function openScreen({ status, complete, input = process.stdin, output = p
       composer[0] += ui.dim(wrapLine("Ask Amnestic or type / for commands", promptWidth)[0]);
     }
 
-    page = height - 5 - composer.length;
+    page = height - 3 - composer.length;
     // Cache wrapped lines until the terminal changes width.
     const body = [];
     let skip = offset;
@@ -156,6 +155,13 @@ export function openScreen({ status, complete, input = process.stdin, output = p
       }
       for (let j = entry.rows.length - 1; j >= 0 && body.length < page; j--) append(entry.rows[j]);
     }
+    // Treat the live card as the oldest rows, outside the clearable transcript.
+    const compact = body.length === page || menu || notice;
+    if (!compact) {
+      const fields = card?.() ?? { model, directory, session: session || "unsaved", tools };
+      const rows = ui.card(fields, width).split("\n");
+      for (let i = rows.length - 1; i >= 0 && body.length < page; i--) append(rows[i]);
+    }
     if (!notice && offset && body.length < page) {
       offset = Math.max(0, offset - skip - page + body.length);
       return render();
@@ -163,11 +169,12 @@ export function openScreen({ status, complete, input = process.stdin, output = p
     body.reverse();
     while (body.length < page) body.push("");
     if (offset) hint = " ↑ Scrolled up " + offset + " lines   PgDn to return";
+    const available = page - headerRows;
     const matches = suggestions();
     if (menu || matches.length) {
       const choices = menu ? menu.choices : matches;
       const index = menu ? menu.index : suggestion;
-      const count = Math.min(page, menu ? page : 7, Math.max(1, choices.length));
+      const count = Math.min(available, menu ? available : 7, Math.max(1, choices.length));
       const first = Math.max(0, Math.min(index - Math.floor(count / 2), choices.length - count));
       const list = choices.slice(first, first + count).map((label, i) => {
         const n = i + first;
@@ -182,27 +189,32 @@ export function openScreen({ status, complete, input = process.stdin, output = p
         composer[0] = ui.accent(clip(" " + menu.title + (menu.search ? "  › " + menu.query : "")));
       }
       if (!list.length) list.push(" No matches");
-      body.splice(menu ? 0 : page - count, count, ...list);
+      body.splice(menu ? headerRows : page - count, count, ...list);
       hint = " ↑↓ choose   " + (menu?.search ? "Type to filter   " : "") + "Enter select   Esc cancel";
     } else if (notice) {
       const details = notice.split("\n").flatMap(line => wrapLine(line, width));
-      const start = Math.max(0, details.length - page - offset);
+      const start = Math.max(0, details.length - available - offset);
       body.fill("");
-      body.splice(0, Math.min(page, details.length), ...details.slice(start, start + page));
+      body.splice(headerRows, Math.min(available, details.length), ...details.slice(start, start + available));
     }
     const info = " " + model + "  ·  tools " + tools;
     const quota = usage ? "  ·  " + usage : "";
     const metrics = quota + (context ? "  ·  " + context : "");
     const footer = clip(widthOf(info + metrics) <= width ? info + metrics :
       widthOf(" " + model + metrics) <= width ? " " + model + metrics : metrics.trimStart().replace(/^· */, " ") + "  · " + info);
-    const rows = [header, divider, ...body.map(text => text.startsWith("› ") ? ui.accent(text) : text),
+    if (compact) {
+      const title = "›_ Amnestic CLI";
+      body[0] = ui.accent(title) + ui.dim(wrapLine(ui.clean(" - " + directory), width - title.length)[0]);
+      body[1] = divider;
+    }
+    const rows = [...body.map(text => text.startsWith("› ") ? ui.accent(text) : text),
       divider, ...composer, ui.dim(clip(hint)), ui.dim(footer)];
     let frame = "\x1b[?25l";
     rows.forEach((row, i) => {
       if (previous[i] !== row) frame += at(i + 1) + "\x1b[2K" + row;
     });
     previous = rows;
-    if (question) frame += at(page + 4 + cursorRow - start, 4 + cursorCol) + "\x1b[?25h";
+    if (question) frame += at(page + 2 + cursorRow - start, 4 + cursorCol) + "\x1b[?25h";
     output.write(frame);
   }
 
@@ -266,7 +278,8 @@ export function openScreen({ status, complete, input = process.stdin, output = p
         menu = null;
       }
     } else if (key.name === "pageup" || key.name === "pagedown") {
-      offset = Math.max(0, offset + (key.name === "pageup" ? page : -page));
+      const step = Math.max(1, page - headerRows);
+      offset = Math.max(0, offset + (key.name === "pageup" ? step : -step));
     } else if (key.ctrl && key.name === "c") {
       if (cancel) cancel();
       else if (editor.line) {

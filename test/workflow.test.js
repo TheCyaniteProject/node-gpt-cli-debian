@@ -144,3 +144,20 @@ test("review reads the tracked diff without exposing tools, updater rejects dirt
   assert.match(output, /reviewed/);
   assert.match(output, /local-output/);
 });
+
+test("/cd updates the workspace, preserves session paths and supports going back", { timeout: 15000 }, async t => {
+  const dir = workspace(t);
+  const child = join(dir, "sub folder");
+  fs.mkdirSync(child);
+  fs.writeFileSync(join(child, "note.txt"), "new workspace");
+  const output = await interactive(t, dir, [
+    "/save original", "/cd sub folder", "/cd", "!pwd", "read @note.txt",
+    "/permissions ask", "write", "y", "/cd -", "/init", "/exit",
+  ]);
+  assert.ok(output.includes("Working directory: " + child));
+  assert.ok(output.includes("Working directory: " + dir + "\n"));
+  assert.ok(fs.readFileSync(join(dir, "original.gptp"), "utf8").includes("new workspace"));
+  assert.equal(fs.existsSync(join(child, "original.gptp")), false);
+  assert.equal(fs.readFileSync(join(child, "edited.txt"), "utf8"), "changed");
+  assert.ok(fs.existsSync(join(dir, "AGENTS.md")));
+});

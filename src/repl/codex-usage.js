@@ -7,18 +7,18 @@ export function usageWindows(snapshot) {
   return windows.flatMap(([minutes, label]) => {
     const limit = limits.find(item => item?.windowDurationMins === minutes);
     if (!Number.isFinite(limit?.usedPercent)) return [];
-    return [{ label, used: limit.usedPercent, reset: limit.resetsAt }];
+    return [{ label, remaining: Math.max(0, Math.min(100, 100 - limit.usedPercent)), reset: limit.resetsAt }];
   });
 }
 
 export function usageDetails(limits) {
   if (!limits.length) return { usage: "Unavailable" };
-  return Object.fromEntries(limits.map(({ label, used, reset }) => {
+  return Object.fromEntries(limits.map(({ label, remaining, reset }) => {
     const time = new Date(reset * 1000);
     const when = Number.isFinite(reset) && Number.isFinite(time.getTime())
       ? " · resets " + time.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
       : "";
-    return [label, used + "% used" + when];
+    return [label, remaining + "% remaining" + when];
   }));
 }
 
@@ -48,7 +48,7 @@ export function createUsageMonitor(codex, redraw) {
   }
   function summary() {
     if (!limits.length) return pending ? "Usage loading…" : "Usage unavailable";
-    return limits.map(({ label, used }) => label + " " + used + "%").join(" · ") + " used";
+    return limits.map(({ label, remaining }) => label + " " + remaining + "%").join(" · ") + " remaining";
   }
   return { refresh, clear, summary, details: () => usageDetails(limits) };
 }

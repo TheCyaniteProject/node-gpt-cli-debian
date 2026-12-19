@@ -1,6 +1,7 @@
 #! /usr/bin/env node
 import { Command, InvalidArgumentError } from "commander";
 import fs from "fs";
+import { homedir } from "node:os";
 import readline from "readline";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -482,11 +483,30 @@ function interactiveModelLabel() {
   return target.qualifiedModel + (usingCodex(target.provider) ? ' · Codex' : '');
 }
 
+function expandHome(value) {
+  return value.replace(/^~(?=$|[\\/])/, () => homedir());
+}
+
+function statusFields(usage, showCodexUsage) {
+  const target = identify(options.model);
+  return {
+    model: target.qualifiedModel,
+    directory: process.cwd(),
+    session: state.sessionFile || 'unsaved',
+    ...(target.provider === 'openai' ? { auth: codex.active() ? 'Codex OAuth' : 'API key' } : {}),
+    ...(showCodexUsage() ? usage.details() : {}),
+    protocol: selectProtocol(getModelCapabilities(target), options.protocol).protocol,
+    tools: options.tools ? appConfig.tools.permissionMode : 'off',
+    turns: state.chatHistory.filter(m => m.role === 'user').length,
+  };
+}
+
 async function startInteractive() {
-  let files, indexedAt = 0;
+  let files, indexedAt = 0, indexedDirectory;
   const showCodexUsage = () => usingCodex(identify(options.model).provider);
   const usage = createUsageMonitor(codex, () => screen?.redraw());
   const status = draft => ({
+    card: () => statusFields(usage, showCodexUsage),
     model: interactiveModelLabel(),
     context: draft && !/^[!/]/.test(draft) ? context(draft).meter : meter,
     usage: showCodexUsage() ? usage.summary() : null,
@@ -523,9 +543,21 @@ async function startInteractive() {
   }
 
   function completer(line) {
+    if (line.startsWith('/cd ')) {
+      const fragment = line.slice(4);
+      const base = fragment.slice(0, fragment.lastIndexOf('/') + 1);
+      const prefix = fragment.slice(base.length);
+      try {
+        const matches = fs.readdirSync(expandHome(base) || '.', { withFileTypes: true })
+          .filter(entry => entry.isDirectory() && entry.name.startsWith(prefix))
+          .map(entry => base + entry.name + '/');
+        return [matches, fragment];
+      } catch { return [[], fragment]; }
+    }
     const mention = line.match(/(?:^|\s)@(\S*)$/);
     if (mention && !line.startsWith("!")) {
-      if (!files || Date.now() - indexedAt > 5000) {
+      if (!files || indexedDirectory !== process.cwd() || Date.now() - indexedAt > 5000) {
+        indexedDirectory = process.cwd();
         try { files = workspaceFiles(); } catch { files = []; }
         indexedAt = Date.now();
       }
@@ -623,17 +655,7 @@ async function interactiveLoop(screen, completer, usage, showCodexUsage) {
   const console = screen?.console || globalThis.console;
   const stdout = screen || process.stdout;
   function showStatus() {
-    const target = identify(options.model);
-    console.log(ui.card({
-      model: target.qualifiedModel,
-      directory: process.cwd(),
-      session: state.sessionFile || 'unsaved',
-      ...(target.provider === 'openai' ? { auth: codex.active() ? 'Codex OAuth' : 'API key' } : {}),
-      ...(showCodexUsage() ? usage.details() : {}),
-      protocol: selectProtocol(getModelCapabilities(target), options.protocol).protocol,
-      tools: options.tools ? appConfig.tools.permissionMode : 'off',
-      turns: state.chatHistory.filter(m => m.role === 'user').length,
-    }));
+    console.log(ui.card(statusFields(usage, showCodexUsage)));
   }
   if (screen) {
     if (!state.chatHistory.some(message => message.role === 'user')) {
@@ -836,7 +858,7 @@ async function interactiveLoop(screen, completer, usage, showCodexUsage) {
           !await askYesNo('Leave the unsaved conversation?')) return;
       loadSession(file);
       screen?.console.clear();
-      showStatus();
+      if (!screen) showStatus();
       for (const message of state.chatHistory) {
         if (['user', 'assistant'].includes(message.role) && message.content) {
           console.log((message.role === 'user' ? '› ' : '• ') + (message.prompt || message.content));
@@ -868,6 +890,7 @@ async function interactiveLoop(screen, completer, usage, showCodexUsage) {
     } finally { screen?.setCancel(null); }
   }
 
+  let previousDirectory;
   async function extraCommand(command) {
     const name = command.split(/\s+/)[0];
     const arg = command.slice(name.length).trim();
@@ -880,6 +903,26 @@ async function interactiveLoop(screen, completer, usage, showCodexUsage) {
       return true;
     }
     switch (name) {
+      case '/cd': {
+        const current = process.cwd();
+        if (arg) {
+          const target = arg === '-' ? previousDirectory : expandHome(arg.replace(/^(["'])(.*)\1$/, '$2'));
+          if (!target) throw new Error('No previous directory.');
+          // Resolve existing files before changing how relative paths are interpreted.
+          const session = state.sessionFile && path.resolve(state.sessionFile);
+          const logFile = path.resolve(logging.file);
+          process.chdir(target);
+          if (process.cwd() !== current) {
+            previousDirectory = current;
+            state.sessionFile = session;
+            logging.file = logFile;
+            clearApprovals();
+            undo.clear(process.cwd());
+          }
+        }
+        console.log('Working directory: ' + ui.clean(process.cwd()));
+        break;
+      }
       case '/context': {
         const info = context();
         console.log('Estimated conversation: ' + info.estimatedTokens + ' tokens · ' + info.omittedTurns + ' prior turns omitted');
@@ -1073,7 +1116,7 @@ async function interactiveLoop(screen, completer, usage, showCodexUsage) {
     if (command === '/new') {
       screen?.console.clear();
       chat.reset();
-      showStatus();
+      if (!screen) showStatus();
       continue;
     }
     if (command === '/diff') {
@@ -1090,7 +1133,7 @@ async function interactiveLoop(screen, completer, usage, showCodexUsage) {
       console.log('  /status              Show workspace and session details');
       console.log('  /new                 Start fresh and detach the saved session');
       console.log('  /models [oai|lms|opr]  Search and select models');
-      for (const name of ['usage','context','compact','resume','fork','rename','export','copy','permissions','plan','review','undo','providers','config','init','update','version']) {
+      for (const name of ['cd','usage','context','compact','resume','fork','rename','export','copy','permissions','plan','review','undo','providers','config','init','update','version']) {
         console.log('  /' + name.padEnd(20) + commandDescriptions[name]);
       }
       console.log('  /model alias <name> <id> · /model reasoning <level> · /model fallback <id|off>');

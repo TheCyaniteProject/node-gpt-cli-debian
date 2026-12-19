@@ -8,9 +8,11 @@ const snapshot = { rateLimitsByLimitId: { codex: { primary: week, secondary: fiv
 
 test("Codex usage identifies windows by duration and includes available reset times", () => {
   const details = usageDetails(usageWindows(snapshot));
-  assert.match(details["5h"], /^0% used · resets .+/);
-  assert.equal(details.Weekly, "72% used");
-  assert.deepEqual(usageDetails(usageWindows({ rateLimits: { secondary: week } })), { Weekly: "72% used" });
+  assert.match(details["5h"], /^100% remaining · resets .+/);
+  const exhausted = { ...week, usedPercent: 100 };
+  assert.equal(usageDetails(usageWindows({ rateLimits: { primary: exhausted } })).Weekly, "0% remaining");
+  assert.equal(details.Weekly, "28% remaining");
+  assert.deepEqual(usageDetails(usageWindows({ rateLimits: { secondary: week } })), { Weekly: "28% remaining" });
   assert.deepEqual(usageWindows({ rateLimits: { primary: { ...fiveHours, windowDurationMins: 1440 } } }), []);
   assert.deepEqual(usageWindows({ rateLimits: { limitId: "other", primary: fiveHours } }), []);
 });
@@ -26,7 +28,7 @@ test("background reads coalesce, cache results and handle failed manual refreshe
   await first;
   await monitor.refresh();
   assert.equal(reads, 1);
-  assert.equal(monitor.summary(), "5h 0% · Weekly 72% used");
+  assert.equal(monitor.summary(), "5h 100% · Weekly 28% remaining");
   await monitor.refresh(true);
   assert.equal(monitor.summary(), "Usage unavailable");
 });

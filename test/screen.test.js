@@ -117,3 +117,35 @@ test("Shift+Enter inserts a newline and double Escape opens prompt editing", asy
   input.write("!\r");
   assert.equal(await edited, "previous!");
 });
+
+test("the status card scrolls with chat and returns after clear", async t => {
+  const { screen, input, output, read } = terminal(t);
+  output.rows = 16;
+  output.columns = 120;
+  const answer = screen.ask("› ");
+  let cursor = 0;
+  async function changes() {
+    await delay(40);
+    const frame = read().slice(cursor);
+    cursor += frame.length;
+    return frame;
+  }
+  assert.match(await changes(), /╭─{117}╮.*›_ Amnestic CLI.*directory  \/project/s);
+  output.columns = 96;
+  output.emit("resize");
+  assert.match(await changes(), /╭─{93}╮/);
+  for (let i = 0; i < 6; i++) screen.console.log("message " + i);
+  const partial = await changes();
+  assert.match(partial, /╰.*╯.*message 5/s);
+  assert.doesNotMatch(partial, /›_ Amnestic CLI/);
+  for (let i = 6; i < 14; i++) screen.console.log("message " + i);
+  assert.match(await changes(), /›_ Amnestic CLI - \/project.*?─{95}.*message 13/s);
+  input.write("\x1b[5~");
+  assert.match(await changes(), /╭.*›_ Amnestic CLI/s);
+  input.write("\x1b[6~");
+  assert.match(await changes(), /›_ Amnestic CLI - \/project/);
+  screen.console.clear();
+  assert.match(await changes(), /╭.*›_ Amnestic CLI.*╰/s);
+  input.write("/exit\r");
+  await answer;
+});

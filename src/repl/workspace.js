@@ -87,7 +87,12 @@ export function createUndo(root = process.cwd()) {
     last.clear();
     return names;
   }
-  return { begin, write, undo, clear: () => { last.clear(); begin(); }, files: () => [...last.keys()] };
+  function clear(nextRoot = root) {
+    last.clear();
+    begin();
+    root = nextRoot;
+  }
+  return { begin, write, undo, clear, files: () => [...last.keys()] };
 }
 
 export function clipboard(text) {
